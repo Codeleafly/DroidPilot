@@ -188,3 +188,57 @@ test('validateWsMessage and validateIpcRequest validate shapes cleanly', () => {
   assert.doesNotThrow(() => validateIpcRequest({ token: 'tok', action: 'daemon.status' }));
   assert.throws(() => validateIpcRequest({ token: '', action: 'daemon.status' }), ProtocolError);
 });
+
+test('gesture segments enforce continuation completeness and reject sentinel ids', () => {
+  // Uncontinued willContinue stroke in segment 0 must be rejected
+  assert.throws(
+    () =>
+      validateCommandParams('gesture', {
+        segments: [
+          { strokes: [{ id: 's1', points: [[100, 100], [200, 200]], willContinue: true }] },
+          { strokes: [{ points: [[200, 200], [300, 300]] }] },
+        ],
+      }),
+    (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD,
+  );
+
+  // Reserved __anonymous__ id rejected
+  assert.throws(
+    () =>
+      validateCommandParams('gesture', {
+        segments: [
+          { strokes: [{ id: '__anonymous__', points: [[100, 100]], willContinue: true }] },
+          { strokes: [{ continuesFrom: '__anonymous__', points: [[100, 100]] }] },
+        ],
+      }),
+    (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD,
+  );
+
+  // Valid single-stroke anonymous continuation succeeds
+  assert.doesNotThrow(() =>
+    validateCommandParams('gesture', {
+      segments: [
+        { strokes: [{ points: [[100, 100], [200, 200]], willContinue: true }] },
+        { strokes: [{ points: [[200, 200], [300, 300]] }] },
+      ],
+    }),
+  );
+
+  // Anonymous willContinue followed by 2 strokes cannot auto-continue safely -> rejected
+  assert.throws(
+    () =>
+      validateCommandParams('gesture', {
+        segments: [
+          { strokes: [{ points: [[100, 100], [200, 200]], willContinue: true }] },
+          { strokes: [{ points: [[200, 200]] }, { points: [[400, 400]] }] },
+        ],
+      }),
+    (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD,
+  );
+
+  // Invalid key inside combo steps rejected
+  assert.throws(
+    () => validateCommandParams('combo', { steps: [{ type: 'key', key: 'INVALID_KEY' }] }),
+    (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD,
+  );
+});

@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -109,7 +110,7 @@ object SafetyGate {
             summary = summary,
             ok = ok,
         )
-        _recentLogs.value = (listOf(entry) + _recentLogs.value).take(25)
+        _recentLogs.update { (listOf(entry) + it).take(25) }
     }
 
     private val confirmationMutex = Mutex()
@@ -156,13 +157,13 @@ object SafetyGate {
         val current = _pendingConfirmation.value
         if (current != null && current.id == id) {
             current.deferred.complete(approved)
-            _pendingConfirmation.value = null
+            _pendingConfirmation.compareAndSet(current, null)
         }
     }
 
     fun cancelPendingConfirmation() {
         val current = _pendingConfirmation.value ?: return
         current.deferred.complete(false)
-        _pendingConfirmation.value = null
+        _pendingConfirmation.compareAndSet(current, null)
     }
 }

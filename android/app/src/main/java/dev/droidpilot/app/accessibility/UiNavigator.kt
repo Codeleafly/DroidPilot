@@ -18,22 +18,22 @@ data class FocusCandidate(
     val bottom: Int,
     val isFocused: Boolean,
 ) {
-    val centerX: Double get() = (left + right) / 2.0
-    val centerY: Double get() = (top + bottom) / 2.0
+    val centerX: Double get() = (left.toDouble() + right.toDouble()) / 2.0
+    val centerY: Double get() = (top.toDouble() + bottom.toDouble()) / 2.0
 }
 
 object UiNavigator {
 
     /**
      * Selects the index in [candidates] to focus next for [direction] relative to [currentIndex].
-     * Returns `null` if [candidates] is empty or no directional match exists.
+     * Returns `null` if [candidates] is null/empty or no directional match exists.
      */
     fun pickNextFocusIndex(
-        candidates: List<FocusCandidate>,
+        candidates: List<FocusCandidate>?,
         currentIndex: Int,
         direction: NavDirection,
     ): Int? {
-        if (candidates.isEmpty()) return null
+        if (candidates.isNullOrEmpty()) return null
 
         if (direction == NavDirection.NEXT) {
             val ordered = candidates.indices.sortedWith(compareBy({ candidates[it].top }, { candidates[it].left }))

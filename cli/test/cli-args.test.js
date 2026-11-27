@@ -138,6 +138,65 @@ test('validates CLI arguments, negative numeric flags, and emits structured --js
     const textValueOnly = await runCli(['type', '--text=--json'], { DROIDPILOT_HOME: emptyHome });
     assert.equal(textValueOnly.code, 1);
     assert.match(textValueOnly.stderr, /ERR_DAEMON_NOT_RUNNING/);
+
+    // Space-separated string flags starting with "-" (e.g. --text "-foo", --path "-bar") must parse cleanly
+    const dashText = await runCli(['type', '--text', '-foo', '--json'], { DROIDPILOT_HOME: emptyHome });
+    assert.equal(dashText.code, 1);
+    assert.equal(JSON.parse(dashText.stdout).error.code, ERROR_CODES.ERR_DAEMON_NOT_RUNNING);
+
+    const dashPath = await runCli(['files', 'ls', '--path', '-weird-dir', '--json'], { DROIDPILOT_HOME: emptyHome });
+    assert.equal(dashPath.code, 1);
+    assert.equal(JSON.parse(dashPath.stdout).error.code, ERROR_CODES.ERR_DAEMON_NOT_RUNNING);
+
+    // Missing value before another --flag must NOT swallow the next flag
+    const missingTextVal = await runCli(['type', '--text', '--json']);
+    assert.equal(missingTextVal.code, 2);
+    assert.match(missingTextVal.stderr, /ERR_INVALID_PAYLOAD/);
+
+    // Positional "--json" after "--" must not trigger JSON error mode
+    const afterDoubleDash = await runCli(['status', '--', '--json'], { DROIDPILOT_HOME: emptyHome });
+    assert.equal(afterDoubleDash.code, 2);
+    assert.equal(afterDoubleDash.stdout, '');
+    assert.match(afterDoubleDash.stderr, /ERR_INVALID_PAYLOAD/);
+
+    // Early schema validation on device/files commands before daemon check
+    const badLaunch = await runCli(['launch', '--component', 'no.slash', '--json'], { DROIDPILOT_HOME: emptyHome });
+    assert.equal(badLaunch.code, 2);
+    assert.equal(JSON.parse(badLaunch.stdout).error.code, ERROR_CODES.ERR_INVALID_PAYLOAD);
+
+    const badUrl = await runCli(['open-url', '--url', 'not_a_url', '--json'], { DROIDPILOT_HOME: emptyHome });
+    assert.equal(badUrl.code, 2);
+    assert.equal(JSON.parse(badUrl.stdout).error.code, ERROR_CODES.ERR_INVALID_PAYLOAD);
+
+    const badComboJson = await runCli(['combo', '--steps', '{"not":"array"}', '--json'], { DROIDPILOT_HOME: emptyHome });
+    assert.equal(badComboJson.code, 2);
+    assert.equal(JSON.parse(badComboJson.stdout).error.code, ERROR_CODES.ERR_INVALID_PAYLOAD);
+
+    const badJoystickCombo = await runCli(['joystick', '--x', '240', '--y', '1800', '--angle', '90', '--json'], {
+      DROIDPILOT_HOME: emptyHome,
+    });
+    assert.equal(badJoystickCombo.code, 2);
+    assert.equal(JSON.parse(badJoystickCombo.stdout).error.code, ERROR_CODES.ERR_INVALID_PAYLOAD);
+
+    const badMultiTapPoints = await runCli(['multi-tap', '--points', '[[100,100]]', '--json'], {
+      DROIDPILOT_HOME: emptyHome,
+    });
+    assert.equal(badMultiTapPoints.code, 2);
+    assert.equal(JSON.parse(badMultiTapPoints.stdout).error.code, ERROR_CODES.ERR_INVALID_PAYLOAD);
+
+    const badTwoFinger = await runCli(
+      ['two-finger-swipe', '--x1', '100', '--y1', '100', '--x2', '200', '--y2', '200', '--spacing', '2', '--json'],
+      { DROIDPILOT_HOME: emptyHome },
+    );
+    assert.equal(badTwoFinger.code, 2);
+    assert.equal(JSON.parse(badTwoFinger.stdout).error.code, ERROR_CODES.ERR_INVALID_PAYLOAD);
+
+    const badGestureBadStartMs = await runCli(
+      ['gesture', '--strokes', '[{"points":[[10,20]],"startMs":"bad"}]', '--json'],
+      { DROIDPILOT_HOME: emptyHome },
+    );
+    assert.equal(badGestureBadStartMs.code, 2);
+    assert.equal(JSON.parse(badGestureBadStartMs.stdout).error.code, ERROR_CODES.ERR_INVALID_PAYLOAD);
   } finally {
     await fs.rm(emptyHome, { recursive: true, force: true });
   }

@@ -9,7 +9,10 @@ import dev.droidpilot.app.protocol.GestureStrokeSpec
 import dev.droidpilot.app.protocol.JoystickButtonSpec
 import dev.droidpilot.app.security.PausedByUserException
 import dev.droidpilot.app.security.SafetyGate
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import kotlin.math.PI
 import kotlin.math.abs
@@ -196,6 +199,15 @@ object GestureEngine {
         screenHeight: Int,
         random: Random = Random.Default,
     ): PlannedStroke {
+        require(x1 in 0..100_000 && y1 in 0..100_000 && x2 in 0..100_000 && y2 in 0..100_000) {
+            "Swipe coordinates must be in 0..100000."
+        }
+        require(durationMs in MIN_STROKE_DURATION_MS..MAX_STROKE_DURATION_MS) {
+            "Swipe durationMs must be in $MIN_STROKE_DURATION_MS..$MAX_STROKE_DURATION_MS."
+        }
+        if (curve != null) require(curve in -2_000..2_000) { "Swipe curve must be in -2000..2000." }
+        if (jitter != null) require(jitter in 0..200) { "Swipe jitter must be in 0..200." }
+
         val effJitter = computeEffectiveJitter(human, jitter)
         val start = computeJitteredPoint(x1.toFloat(), y1.toFloat(), effJitter, screenWidth, screenHeight, random)
         val end = computeJitteredPoint(x2.toFloat(), y2.toFloat(), effJitter, screenWidth, screenHeight, random)
@@ -254,6 +266,15 @@ object GestureEngine {
         screenWidth: Int,
         screenHeight: Int,
     ): PinchVectors {
+        require(centerX in 0..100_000 && centerY in 0..100_000) {
+            "Pinch center coordinates must be in 0..100000."
+        }
+        require(scale.isFinite() && scale in 0.05..20.0) {
+            "Pinch scale must be a finite number in 0.05..20.0."
+        }
+        require(spread in 10..10_000) {
+            "Pinch spread must be in 10..10000."
+        }
         val halfDiagonal = (spread.toDouble() / 2.0) / sqrt(2.0)
         val clampedScale = scale.coerceIn(0.05, 20.0)
 
@@ -301,16 +322,20 @@ object GestureEngine {
         require(points.size in 2..MAX_STROKES_PER_GESTURE) {
             "multi_tap requires 2..$MAX_STROKES_PER_GESTURE points."
         }
+        require(durationMs in MIN_STROKE_DURATION_MS..MAX_STROKE_DURATION_MS) {
+            "durationMs must be in $MIN_STROKE_DURATION_MS..$MAX_STROKE_DURATION_MS."
+        }
         require(staggerMs in 0L..5_000L) { "staggerMs must be in 0..5000." }
-        val baseDur = durationMs.coerceIn(MIN_STROKE_DURATION_MS, MAX_STROKE_DURATION_MS)
+        if (jitter != null) require(jitter in 0..200) { "jitter must be in 0..200." }
+        val baseDur = durationMs
         require((points.size - 1) * staggerMs + baseDur <= MAX_STROKE_DURATION_MS) {
             "multi_tap total span exceeds ${MAX_STROKE_DURATION_MS}ms."
         }
 
         val effJitter = computeEffectiveJitter(human, jitter)
         return points.mapIndexed { idx, pt ->
-            require(pt.size == 2 && pt[0].isFinite() && pt[1].isFinite()) {
-                "Each multi_tap point must be a finite [x, y] pair."
+            require(pt.size == 2 && pt[0].isFinite() && pt[1].isFinite() && pt[0] in 0f..100_000f && pt[1] in 0f..100_000f) {
+                "Each multi_tap point must be a finite [x, y] pair in 0..100000."
             }
             val pos = computeJitteredPoint(pt[0], pt[1], effJitter, screenWidth, screenHeight, random)
             val humanStagger = if (human && idx > 0) random.nextLong(0L, 15L) else 0L
@@ -338,7 +363,14 @@ object GestureEngine {
         screenHeight: Int,
         random: Random = Random.Default,
     ): List<PlannedStroke> {
+        require(x1 in 0..100_000 && y1 in 0..100_000 && x2 in 0..100_000 && y2 in 0..100_000) {
+            "two_finger_swipe coordinates must be in 0..100000."
+        }
         require(spacing in 10..2_000) { "spacing must be in 10..2000." }
+        require(durationMs in MIN_STROKE_DURATION_MS..MAX_STROKE_DURATION_MS) {
+            "durationMs must be in $MIN_STROKE_DURATION_MS..$MAX_STROKE_DURATION_MS."
+        }
+        if (jitter != null) require(jitter in 0..200) { "jitter must be in 0..200." }
         val dx = (x2 - x1).toFloat()
         val dy = (y2 - y1).toFloat()
         val len = hypot(dx, dy)
@@ -404,11 +436,19 @@ object GestureEngine {
         screenHeight: Int,
         random: Random = Random.Default,
     ): List<PlannedStroke> {
+        require(centerX in 0..100_000 && centerY in 0..100_000) {
+            "rotate center coordinates must be in 0..100000."
+        }
         require(angleDeg.isFinite() && angleDeg != 0.0 && angleDeg in -720.0..720.0) {
             "rotate angle must be non-zero in [-720, 720]."
         }
         require(radius in 10..5_000) { "rotate radius must be in 10..5000." }
-        require(startAngleDeg.isFinite()) { "startAngle must be finite." }
+        require(startAngleDeg.isFinite() && startAngleDeg in -3_600.0..3_600.0) {
+            "startAngle must be finite in [-3600, 3600]."
+        }
+        require(durationMs in 10L..MAX_STROKE_DURATION_MS) {
+            "rotate durationMs must be in 10..$MAX_STROKE_DURATION_MS."
+        }
 
         val steps = (abs(angleDeg) / 6.0).roundToInt().coerceIn(8, 64)
         val startRad = Math.toRadians(startAngleDeg)
@@ -465,6 +505,8 @@ object GestureEngine {
         screenHeight: Int,
         random: Random = Random.Default,
     ): List<Vec2> {
+        require(x in 0..100_000 && y in 0..100_000) { "Joystick origin (x, y) must be in 0..100000." }
+        require(jitterPx in 0..200) { "Joystick jitter must be in 0..200." }
         val hasPolar = angleDeg != null || distance != null
         val hasDelta = dx != null || dy != null
         val hasWaypoints = waypoints != null
@@ -476,8 +518,8 @@ object GestureEngine {
         val start = computeJitteredPoint(x.toFloat(), y.toFloat(), jitterPx, screenWidth, screenHeight, random)
         return when {
             hasPolar -> {
-                require(angleDeg != null && angleDeg.isFinite() && distance != null && distance in 1..5_000) {
-                    "Polar joystick requires finite angle and distance in 1..5000."
+                require(angleDeg != null && angleDeg.isFinite() && angleDeg in -3_600.0..3_600.0 && distance != null && distance in 1..5_000) {
+                    "Polar joystick requires finite angle in [-3600, 3600] and distance in 1..5000."
                 }
                 val rad = Math.toRadians(angleDeg)
                 val targetX = x + distance * cos(rad)
@@ -498,14 +540,75 @@ object GestureEngine {
                 val pts = ArrayList<Vec2>(wps.size + 1)
                 pts.add(start)
                 for (wp in wps) {
-                    require(wp.size == 2 && wp[0].isFinite() && wp[1].isFinite()) {
-                        "Each joystick waypoint must be a finite [x, y] pair."
+                    require(wp.size == 2 && wp[0].isFinite() && wp[1].isFinite() && wp[0] in 0f..100_000f && wp[1] in 0f..100_000f) {
+                        "Each joystick waypoint must be a finite [x, y] pair in 0..100000."
                     }
                     pts.add(computeJitteredPoint(wp[0], wp[1], jitterPx, screenWidth, screenHeight, random))
                 }
                 pts
             }
         }
+    }
+
+    fun validateJoystickParams(
+        x: Int,
+        y: Int,
+        angleDeg: Double? = null,
+        distance: Int? = null,
+        dx: Int? = null,
+        dy: Int? = null,
+        waypoints: List<List<Float>>? = null,
+        moveMs: Long? = null,
+        holdMs: Long = 500L,
+        buttons: List<JoystickButtonSpec> = emptyList(),
+        jitter: Int? = null,
+    ): Long {
+        require(x in 0..100_000 && y in 0..100_000) { "Joystick origin (x, y) must be in 0..100000." }
+        if (jitter != null) require(jitter in 0..200) { "Joystick jitter must be in 0..200." }
+        val hasPolar = angleDeg != null || distance != null
+        val hasDelta = dx != null || dy != null
+        val hasWaypoints = waypoints != null
+        val modeCount = (if (hasPolar) 1 else 0) + (if (hasDelta) 1 else 0) + (if (hasWaypoints) 1 else 0)
+        require(modeCount == 1) {
+            "joystick requires exactly one target mode: (angle + distance), (dx + dy), or waypoints."
+        }
+        when {
+            hasPolar -> require(
+                angleDeg != null && angleDeg.isFinite() && angleDeg in -3_600.0..3_600.0 &&
+                    distance != null && distance in 1..5_000,
+            ) { "Polar joystick requires finite angle in [-3600, 3600] and distance in 1..5000." }
+            hasDelta -> require(dx != null && dy != null && dx in -5_000..5_000 && dy in -5_000..5_000) {
+                "Delta joystick requires dx and dy in -5000..5000."
+            }
+            else -> {
+                val wps = waypoints!!
+                require(wps.size in 1..20) { "joystick waypoints must contain 1..20 points." }
+                for (wp in wps) {
+                    require(wp.size == 2 && wp[0].isFinite() && wp[1].isFinite() && wp[0] in 0f..100_000f && wp[1] in 0f..100_000f) {
+                        "Each joystick waypoint must be a finite [x, y] pair in 0..100000."
+                    }
+                }
+            }
+        }
+
+        val defaultMoveMs = if (waypoints != null) max(120L, waypoints.size * 80L) else 120L
+        val safeMoveMs = moveMs ?: defaultMoveMs
+        require(safeMoveMs in 1L..30_000L) { "joystick moveMs must be in 1..30000." }
+        require(holdMs in 0L..55_000L) { "joystick holdMs must be in 0..55000." }
+        val totalMs = safeMoveMs + holdMs
+        require(totalMs <= MAX_STROKE_DURATION_MS) {
+            "joystick moveMs + holdMs exceeds ${MAX_STROKE_DURATION_MS}ms."
+        }
+        require(buttons.size <= 9) { "joystick supports at most 9 concurrent buttons." }
+        for ((idx, btn) in buttons.withIndex()) {
+            require(btn.x in 0..100_000 && btn.y in 0..100_000) { "Button[$idx] coordinates must be in 0..100000." }
+            require(btn.atMs in 0L until MAX_STROKE_DURATION_MS) { "Button[$idx].atMs out of range." }
+            require(btn.durationMs in 1L..10_000L) { "Button[$idx].durationMs must be in 1..10000." }
+            require(btn.atMs + btn.durationMs <= totalMs) {
+                "Button[$idx] end (${btn.atMs + btn.durationMs}ms) exceeds joystick total (${totalMs}ms)."
+            }
+        }
+        return totalMs
     }
 
     /**
@@ -529,14 +632,22 @@ object GestureEngine {
         screenHeight: Int,
         random: Random = Random.Default,
     ): List<List<PlannedStroke>> {
+        val totalMs = validateJoystickParams(
+            x = x,
+            y = y,
+            angleDeg = angleDeg,
+            distance = distance,
+            dx = dx,
+            dy = dy,
+            waypoints = waypoints,
+            moveMs = moveMs,
+            holdMs = holdMs,
+            buttons = buttons,
+            jitter = jitter,
+        )
         val defaultMoveMs = if (waypoints != null) max(120L, waypoints.size * 80L) else 120L
-        val safeMoveMs = (moveMs ?: defaultMoveMs).coerceIn(1L, 30_000L)
-        val safeHoldMs = holdMs.coerceIn(0L, 55_000L)
-        val totalMs = safeMoveMs + safeHoldMs
-        require(totalMs <= MAX_STROKE_DURATION_MS) {
-            "joystick moveMs + holdMs exceeds ${MAX_STROKE_DURATION_MS}ms."
-        }
-        require(buttons.size <= 9) { "joystick supports at most 9 concurrent buttons." }
+        val safeMoveMs = moveMs ?: defaultMoveMs
+        val safeHoldMs = holdMs
 
         val effJitter = computeEffectiveJitter(human, jitter, defaultHumanJitter = 3)
         val joyPoints = computeJoystickPoints(
@@ -554,11 +665,6 @@ object GestureEngine {
         )
 
         val btnPlanned = buttons.mapIndexed { idx, btn ->
-            require(btn.atMs in 0L until MAX_STROKE_DURATION_MS) { "Button[$idx].atMs out of range." }
-            require(btn.durationMs in 1L..10_000L) { "Button[$idx].durationMs must be in 1..10000." }
-            require(btn.atMs + btn.durationMs <= totalMs) {
-                "Button[$idx] end (${btn.atMs + btn.durationMs}ms) exceeds joystick total (${totalMs}ms)."
-            }
             val pos = computeJitteredPoint(btn.x.toFloat(), btn.y.toFloat(), effJitter, screenWidth, screenHeight, random)
             Triple(idx, pos, btn)
         }
@@ -665,25 +771,42 @@ object GestureEngine {
             require(spec.points.isNotEmpty() && spec.points.size <= 500) {
                 "Each stroke must contain 1..500 [x, y] points."
             }
+            if (spec.id != null) {
+                require(spec.id.isNotBlank() && spec.id.length <= 64 && spec.id != "__anonymous__") {
+                    "Stroke id must be a non-empty string (<= 64 chars)."
+                }
+            }
+            if (spec.continuesFrom != null) {
+                require(spec.continuesFrom.isNotBlank() && spec.continuesFrom.length <= 64 && spec.continuesFrom != "__anonymous__") {
+                    "Stroke continuesFrom must be a valid stroke id."
+                }
+            }
             if (!allowContinuations) {
                 require(!spec.willContinue && spec.continuesFrom == null) {
                     "willContinue / continuesFrom require multi-segment gesture."
                 }
             }
             val pts = spec.points.map { pt ->
-                require(pt.size == 2 && pt[0].isFinite() && pt[1].isFinite()) {
-                    "Each point must be a finite [x, y] pair."
+                require(pt.size == 2 && pt[0].isFinite() && pt[1].isFinite() && pt[0] in 0f..100_000f && pt[1] in 0f..100_000f) {
+                    "Each point must be a finite [x, y] pair in 0..100000."
                 }
                 clampVec(pt[0], pt[1], screenWidth, screenHeight)
             }
-            val safeStart = spec.startMs.coerceIn(0L, MAX_STROKE_DURATION_MS - 1L)
-            val safeDuration = spec.durationMs.coerceIn(MIN_STROKE_DURATION_MS, MAX_STROKE_DURATION_MS - safeStart)
+            require(spec.startMs in 0L until MAX_STROKE_DURATION_MS) {
+                "Stroke startMs must be in 0..${MAX_STROKE_DURATION_MS - 1}."
+            }
+            require(spec.durationMs in MIN_STROKE_DURATION_MS..MAX_STROKE_DURATION_MS) {
+                "Stroke durationMs must be in $MIN_STROKE_DURATION_MS..$MAX_STROKE_DURATION_MS."
+            }
+            require(spec.startMs + spec.durationMs <= MAX_STROKE_DURATION_MS) {
+                "Stroke startMs + durationMs exceeds ${MAX_STROKE_DURATION_MS}ms."
+            }
             PlannedStroke(
                 id = spec.id,
                 continuesFrom = spec.continuesFrom,
                 points = pts,
-                startMs = safeStart,
-                durationMs = safeDuration,
+                startMs = spec.startMs,
+                durationMs = spec.durationMs,
                 smooth = spec.smooth,
                 willContinue = spec.willContinue,
             )
@@ -727,6 +850,13 @@ object GestureEngine {
                     require(stroke.startMs == 0L) {
                         "Continued stroke '${stroke.continuesFrom}' must have startMs = 0."
                     }
+                } else if (
+                    sIdx > 0 &&
+                    "__anonymous__" in prevContinuedIds &&
+                    planned.size == 1 &&
+                    stroke.startMs == 0L
+                ) {
+                    usedContinuations.add("__anonymous__")
                 }
                 if (stroke.willContinue) {
                     require(!isLast) { "Final gesture segment cannot set willContinue = true." }
@@ -734,6 +864,12 @@ object GestureEngine {
                     require(nextContinuedIds.add(key)) {
                         "Multiple willContinue strokes in Segment[$sIdx] require unique stroke ids."
                     }
+                }
+            }
+            if (sIdx > 0) {
+                require(usedContinuations.size == prevContinuedIds.size) {
+                    val missing = prevContinuedIds - usedContinuations
+                    "Segment[$sIdx] must continue all willContinue strokes from Segment[${sIdx - 1}] (missing: $missing)."
                 }
             }
             totalDurationMs += segMaxEnd
@@ -746,13 +882,26 @@ object GestureEngine {
         return plannedSegments
     }
 
-    private fun buildPath(
-        planned: PlannedStroke,
-        screenWidth: Int,
-        screenHeight: Int,
-        forcedStart: Vec2? = null,
-    ): Pair<Path, Vec2> {
-        val rawPoints = if (forcedStart != null) {
+    internal data class PreparedStroke(
+        val key: String?,
+        val continuesKey: String?,
+        val rawPoints: List<Vec2>,
+        val startMs: Long,
+        val durationMs: Long,
+        val smooth: Boolean,
+        val willContinue: Boolean,
+        val isQuadraticControl: Boolean,
+        val endVec: Vec2,
+    )
+
+    internal interface GestureSegmentAdapter {
+        val supportsContinue: Boolean
+        suspend fun dispatchSegment(strokes: List<PreparedStroke>, screenWidth: Int, screenHeight: Int): Boolean
+        suspend fun releaseActiveContinuations(activeKeys: List<Pair<String, Vec2>>, screenWidth: Int, screenHeight: Int)
+    }
+
+    private fun resolveRawPoints(planned: PlannedStroke, forcedStart: Vec2?): List<Vec2> {
+        return if (forcedStart != null) {
             val first = planned.points.first()
             if (hypot(first.x - forcedStart.x, first.y - forcedStart.y) > 0.05f) {
                 listOf(forcedStart) + planned.points
@@ -762,20 +911,26 @@ object GestureEngine {
         } else {
             planned.points
         }
+    }
 
+    private fun buildPathFromRaw(
+        rawPoints: List<Vec2>,
+        isQuadraticControl: Boolean,
+        smooth: Boolean,
+        screenWidth: Int,
+        screenHeight: Int,
+    ): Path {
         val path = Path()
         if (rawPoints.size == 1) {
             path.moveTo(rawPoints[0].x, rawPoints[0].y)
-            return path to rawPoints[0]
+            return path
         }
-
-        if (planned.isQuadraticControl && rawPoints.size == 3) {
+        if (isQuadraticControl && rawPoints.size == 3) {
             path.moveTo(rawPoints[0].x, rawPoints[0].y)
             path.quadTo(rawPoints[1].x, rawPoints[1].y, rawPoints[2].x, rawPoints[2].y)
-            return path to rawPoints[2]
+            return path
         }
-
-        if (planned.smooth && rawPoints.size >= 3) {
+        if (smooth && rawPoints.size >= 3) {
             val sampled = sampleCatmullRom(rawPoints, screenWidth, screenHeight, samplesPerSegment = 8)
             path.moveTo(sampled[0].x, sampled[0].y)
             for (i in 1 until sampled.size - 1) {
@@ -784,14 +939,184 @@ object GestureEngine {
                 path.quadTo(sampled[i].x, sampled[i].y, midX, midY)
             }
             path.lineTo(sampled.last().x, sampled.last().y)
-            return path to sampled.last()
+            return path
         }
-
         path.moveTo(rawPoints[0].x, rawPoints[0].y)
         for (i in 1 until rawPoints.size) {
             path.lineTo(rawPoints[i].x, rawPoints[i].y)
         }
-        return path to rawPoints.last()
+        return path
+    }
+
+    private class AndroidGestureSegmentAdapter(
+        private val service: AccessibilityService,
+    ) : GestureSegmentAdapter {
+        private val liveStrokes = LinkedHashMap<String, GestureDescription.StrokeDescription>()
+
+        override val supportsContinue: Boolean
+            get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+
+        override suspend fun dispatchSegment(
+            strokes: List<PreparedStroke>,
+            screenWidth: Int,
+            screenHeight: Int,
+        ): Boolean {
+            val sysMax = runCatching { GestureDescription.getMaxStrokeCount() }.getOrDefault(MAX_STROKES_PER_GESTURE)
+            val effectiveMax = if (sysMax > 0) min(MAX_STROKES_PER_GESTURE, sysMax) else MAX_STROKES_PER_GESTURE
+            require(strokes.size in 1..effectiveMax) {
+                "Segment stroke count (${strokes.size}) exceeds max ($effectiveMax)."
+            }
+
+            val builder = GestureDescription.Builder()
+            val consumedKeys = mutableSetOf<String>()
+            val nextStrokes = LinkedHashMap<String, GestureDescription.StrokeDescription>()
+
+            for (prep in strokes) {
+                val path = buildPathFromRaw(
+                    rawPoints = prep.rawPoints,
+                    isQuadraticControl = prep.isQuadraticControl,
+                    smooth = prep.smooth,
+                    screenWidth = screenWidth,
+                    screenHeight = screenHeight,
+                )
+                val prevStroke = prep.continuesKey?.let { key ->
+                    liveStrokes[key]
+                        ?: throw IllegalArgumentException("Missing previous StrokeDescription for key='$key'.")
+                }
+                val stroke = if (prevStroke != null && supportsContinue) {
+                    consumedKeys.add(prep.continuesKey!!)
+                    prevStroke.continueStroke(path, 0L, prep.durationMs, prep.willContinue)
+                } else if (prep.willContinue && supportsContinue) {
+                    GestureDescription.StrokeDescription(path, prep.startMs, prep.durationMs, true)
+                } else {
+                    GestureDescription.StrokeDescription(path, prep.startMs, prep.durationMs)
+                }
+                builder.addStroke(stroke)
+                if (prep.willContinue && prep.key != null) {
+                    nextStrokes[prep.key] = stroke
+                }
+            }
+
+            val ok = dispatch(service, builder.build())
+            if (ok) {
+                for (k in consumedKeys) {
+                    liveStrokes.remove(k)
+                }
+                liveStrokes.putAll(nextStrokes)
+            }
+            return ok
+        }
+
+        override suspend fun releaseActiveContinuations(
+            activeKeys: List<Pair<String, Vec2>>,
+            screenWidth: Int,
+            screenHeight: Int,
+        ) {
+            if (!supportsContinue || activeKeys.isEmpty()) {
+                liveStrokes.clear()
+                return
+            }
+            val builder = GestureDescription.Builder()
+            var added = 0
+            for ((key, endVec) in activeKeys) {
+                if (added >= MAX_STROKES_PER_GESTURE) break
+                val prevStroke = liveStrokes.remove(key) ?: continue
+                val releasePath = Path().apply {
+                    moveTo(clampX(endVec.x, screenWidth), clampY(endVec.y, screenHeight))
+                }
+                builder.addStroke(prevStroke.continueStroke(releasePath, 0L, 1L, false))
+                added += 1
+            }
+            liveStrokes.clear()
+            if (added > 0) {
+                withTimeoutOrNull(1_500L) {
+                    dispatch(service, builder.build())
+                }
+            }
+        }
+    }
+
+    internal suspend fun dispatchSegmentsWithAdapter(
+        adapter: GestureSegmentAdapter,
+        segments: List<List<PlannedStroke>>,
+        screenWidth: Int,
+        screenHeight: Int,
+        isPaused: () -> Boolean = { SafetyGate.isPaused.value },
+    ): Boolean {
+        val activeContinued = LinkedHashMap<String, Vec2>()
+
+        try {
+            for ((segIdx, segment) in segments.withIndex()) {
+                if (isPaused()) throw PausedByUserException()
+                require(segment.size in 1..MAX_STROKES_PER_GESTURE) {
+                    "Segment[$segIdx] must contain 1..$MAX_STROKES_PER_GESTURE strokes."
+                }
+
+                val prepared = ArrayList<PreparedStroke>(segment.size)
+                for (planned in segment) {
+                    val useWillContinue = planned.willContinue && segIdx < segments.lastIndex && adapter.supportsContinue
+                    val continuesKey: String? = when {
+                        planned.continuesFrom != null -> {
+                            val k = "id:${planned.continuesFrom}"
+                            require(k in activeContinued) {
+                                "Missing previous stroke for continuesFrom='${planned.continuesFrom}'."
+                            }
+                            k
+                        }
+                        segIdx > 0 && planned.startMs == 0L && segment.size == 1 && "__anonymous__" in activeContinued ->
+                            "__anonymous__"
+                        else -> null
+                    }
+                    val forcedStart = continuesKey?.let { activeContinued[it] }
+                    val rawPoints = resolveRawPoints(planned, forcedStart)
+                    val endVec = clampVec(rawPoints.last().x, rawPoints.last().y, screenWidth, screenHeight)
+                    val safeStart = if (continuesKey != null) 0L else planned.startMs.coerceIn(0L, MAX_STROKE_DURATION_MS - 1L)
+                    val safeDuration = planned.durationMs.coerceIn(MIN_STROKE_DURATION_MS, MAX_STROKE_DURATION_MS - safeStart)
+                    val ownKey = if (useWillContinue) {
+                        planned.id?.let { "id:$it" } ?: "__anonymous__"
+                    } else {
+                        null
+                    }
+                    prepared.add(
+                        PreparedStroke(
+                            key = ownKey,
+                            continuesKey = continuesKey,
+                            rawPoints = rawPoints,
+                            startMs = safeStart,
+                            durationMs = safeDuration,
+                            smooth = planned.smooth,
+                            willContinue = useWillContinue,
+                            isQuadraticControl = planned.isQuadraticControl,
+                            endVec = endVec,
+                        ),
+                    )
+                }
+
+                val dispatched = adapter.dispatchSegment(prepared, screenWidth, screenHeight)
+                if (!dispatched) return false
+
+                for (prep in prepared) {
+                    if (prep.continuesKey != null) {
+                        activeContinued.remove(prep.continuesKey)
+                    }
+                    if (prep.willContinue && prep.key != null) {
+                        activeContinued[prep.key] = prep.endVec
+                    }
+                }
+                if (isPaused()) throw PausedByUserException()
+            }
+            return true
+        } finally {
+            if (activeContinued.isNotEmpty()) {
+                val toRelease = activeContinued.entries.map { it.key to it.value }
+                activeContinued.clear()
+                withContext(NonCancellable) {
+                    runCatching {
+                        adapter.releaseActiveContinuations(toRelease, screenWidth, screenHeight)
+                    }
+                }
+            }
+        }
     }
 
     suspend fun dispatchPlannedSegments(
@@ -801,61 +1126,13 @@ object GestureEngine {
         screenHeight: Int,
         isPaused: () -> Boolean = { SafetyGate.isPaused.value },
     ): Boolean {
-        var continuedById = mutableMapOf<String, Pair<GestureDescription.StrokeDescription, Vec2>>()
-        var anonymousContinuation: Pair<GestureDescription.StrokeDescription, Vec2>? = null
-
-        try {
-            for ((segIdx, segment) in segments.withIndex()) {
-                if (isPaused()) throw PausedByUserException()
-                val builder = GestureDescription.Builder()
-                val nextContinuedById = mutableMapOf<String, Pair<GestureDescription.StrokeDescription, Vec2>>()
-                var nextAnonymous: Pair<GestureDescription.StrokeDescription, Vec2>? = null
-
-                for (planned in segment) {
-                    val canContinueApi = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                    val useWillContinue = planned.willContinue && segIdx < segments.lastIndex && canContinueApi
-
-                    val prevPair: Pair<GestureDescription.StrokeDescription, Vec2>? = when {
-                        planned.continuesFrom != null -> continuedById[planned.continuesFrom]
-                            ?: throw IllegalArgumentException("Missing previous stroke for continuesFrom='${planned.continuesFrom}'.")
-                        segIdx > 0 && planned.startMs == 0L && segment.size == 1 && anonymousContinuation != null -> anonymousContinuation
-                        else -> null
-                    }
-
-                    val (path, endVec) = buildPath(planned, screenWidth, screenHeight, forcedStart = prevPair?.second)
-                    val safeStart = if (prevPair != null) 0L else planned.startMs.coerceIn(0L, MAX_STROKE_DURATION_MS - 1L)
-                    val safeDuration = planned.durationMs.coerceIn(MIN_STROKE_DURATION_MS, MAX_STROKE_DURATION_MS - safeStart)
-
-                    val stroke = if (prevPair != null && canContinueApi) {
-                        prevPair.first.continueStroke(path, 0L, safeDuration, useWillContinue)
-                    } else if (useWillContinue && canContinueApi) {
-                        GestureDescription.StrokeDescription(path, safeStart, safeDuration, true)
-                    } else {
-                        GestureDescription.StrokeDescription(path, safeStart, safeDuration)
-                    }
-
-                    builder.addStroke(stroke)
-                    if (useWillContinue) {
-                        if (planned.id != null) {
-                            nextContinuedById[planned.id] = stroke to endVec
-                        } else {
-                            nextAnonymous = stroke to endVec
-                        }
-                    }
-                }
-
-                val dispatched = dispatch(service, builder.build())
-                if (isPaused()) throw PausedByUserException()
-                if (!dispatched) return false
-
-                continuedById = nextContinuedById
-                anonymousContinuation = nextAnonymous
-            }
-            return true
-        } finally {
-            continuedById.clear()
-            anonymousContinuation = null
-        }
+        return dispatchSegmentsWithAdapter(
+            adapter = AndroidGestureSegmentAdapter(service),
+            segments = segments,
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
+            isPaused = isPaused,
+        )
     }
 
     suspend fun tap(
@@ -868,6 +1145,11 @@ object GestureEngine {
         human: Boolean = false,
         jitter: Int? = null,
     ): Boolean {
+        require(x in 0..100_000 && y in 0..100_000) { "Tap coordinates must be in 0..100000." }
+        require(durationMs in MIN_STROKE_DURATION_MS..MAX_STROKE_DURATION_MS) {
+            "Tap durationMs must be in $MIN_STROKE_DURATION_MS..$MAX_STROKE_DURATION_MS."
+        }
+        if (jitter != null) require(jitter in 0..200) { "Tap jitter must be in 0..200." }
         val effJitter = computeEffectiveJitter(human, jitter)
         val pos = computeJitteredPoint(x.toFloat(), y.toFloat(), effJitter, screenWidth, screenHeight)
         val effDuration = computeHumanDuration(durationMs, human)
@@ -922,8 +1204,11 @@ object GestureEngine {
         screenWidth: Int,
         screenHeight: Int,
     ): Boolean {
+        require(durationMs in 10L..MAX_STROKE_DURATION_MS) {
+            "pinch durationMs must be in 10..$MAX_STROKE_DURATION_MS."
+        }
         val vectors = computePinchVectors(centerX, centerY, scale, spread, screenWidth, screenHeight)
-        val clampedDuration = durationMs.coerceIn(10L, MAX_STROKE_DURATION_MS)
+        val clampedDuration = durationMs
         val strokes = listOf(
             PlannedStroke(
                 points = listOf(

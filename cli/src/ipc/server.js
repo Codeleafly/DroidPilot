@@ -37,6 +37,8 @@ export class IpcServer {
     this.startedAt = new Date().toISOString();
     this.netServer = null;
     this.clients = new Set();
+    this.closed = false;
+    this.stateWriteChain = Promise.resolve();
   }
 
   async start() {
@@ -88,25 +90,35 @@ export class IpcServer {
   }
 
   async writeStateFile() {
-    const wsAddr = this.wsServer.address();
-    const state = {
-      pid: process.pid,
-      ipcSocketPath: this.socketPath,
-      ipcTcpPort: this.ipcTcpPort,
-      ipcToken: this.ipcToken,
-      wsHost: wsAddr?.address ?? null,
-      wsPort: wsAddr?.port ?? null,
-      publicUrl: this.publicUrl,
-      outDir: this.outDir,
-      startedAt: this.startedAt,
-      connectedDevice: this.wsServer.getConnectedDevice(),
-    };
-    const tmp = `${this.stateFile}.${process.pid}.tmp`;
-    await fs.writeFile(tmp, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
-    await fs.rename(tmp, this.stateFile);
+    this.stateWriteChain = this.stateWriteChain.then(async () => {
+      if (this.closed) return;
+      const wsAddr = this.wsServer.address();
+      const state = {
+        pid: process.pid,
+        ipcSocketPath: this.socketPath,
+        ipcTcpPort: this.ipcTcpPort,
+        ipcToken: this.ipcToken,
+        wsHost: wsAddr?.address ?? null,
+        wsPort: wsAddr?.port ?? null,
+        publicUrl: this.publicUrl,
+        outDir: this.outDir,
+        startedAt: this.startedAt,
+        connectedDevice: this.wsServer.getConnectedDevice(),
+      };
+      const tmp = `${this.stateFile}.${process.pid}.tmp`;
+      await fs.writeFile(tmp, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+      if (this.closed) {
+        await fs.rm(tmp, { force: true }).catch(() => {});
+        return;
+      }
+      await fs.rename(tmp, this.stateFile);
+    });
+    return this.stateWriteChain;
   }
 
   async close() {
+    this.closed = true;
+    await this.stateWriteChain.catch(() => {});
     if (this.netServer) {
       const srv = this.netServer;
       this.netServer = null;

@@ -55,8 +55,24 @@ class PilotWsClient(
     private val onCommandRequest: suspend (id: String, command: String, params: kotlinx.serialization.json.JsonObject, uploadedBytes: ByteArray?) -> Unit,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val jobLock = Any()
     @Volatile
     private var commandJob = SupervisorJob()
+
+    private fun cancelActiveCommands() {
+        synchronized(jobLock) {
+            commandJob.cancel()
+            commandJob = SupervisorJob()
+        }
+    }
+
+    private fun launchCommand(block: suspend () -> Unit) {
+        synchronized(jobLock) {
+            scope.launch(commandJob) {
+                block()
+            }
+        }
+    }
     private val client = OkHttpClient.Builder()
         .pingInterval(20, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -128,8 +144,7 @@ class PilotWsClient(
         shouldStayConnected = false
         reconnectJob?.cancel()
         reconnectJob = null
-        commandJob.cancel()
-        commandJob = SupervisorJob()
+        cancelActiveCommands()
         val oldWs = webSocket
         webSocket = null
         oldWs?.close(1000, "User disconnected")
@@ -319,14 +334,14 @@ class PilotWsClient(
                 val command = envelope.command ?: return
                 val params = envelope.params ?: kotlinx.serialization.json.JsonObject(emptyMap())
                 val uploadedResult = runCatching { getUploadedBytes(id) }
-                scope.launch(commandJob) {
+                launchCommand {
                     val uploaded = uploadedResult.getOrElse { err ->
                         sendCommandResponse(
                             id = id,
                             ok = false,
                             error = CmdErrorDto(ErrorCodes.ERR_INVALID_PAYLOAD, err.message ?: "Invalid upload payload"),
                         )
-                        return@launch
+                        return@launchCommand
                     }
                     onCommandRequest(id, command, params, uploaded)
                 }
@@ -339,6 +354,7 @@ class PilotWsClient(
         val meta = decoded.metadata
         if (meta.chunkIndex < 0 || meta.totalChunks < 1 || meta.chunkIndex >= meta.totalChunks) return
         val id = meta.id
+        if (incomingChunks.size >= 64 && !incomingChunks.containsKey(id)) return
         incomingTotals[id] = meta.totalChunks
         if (!meta.sha256.isNullOrBlank()) {
             incomingExpectedSha[id] = meta.sha256
@@ -350,6 +366,7 @@ class PilotWsClient(
     private fun handleSocketTerminated(ws: WebSocket, code: Int, reason: String) {
         if (ws !== webSocket) return
         webSocket = null
+        cancelActiveCommands()
         incomingChunks.clear()
         incomingTotals.clear()
         incomingExpectedSha.clear()
