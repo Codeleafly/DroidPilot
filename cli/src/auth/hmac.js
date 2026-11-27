@@ -1,0 +1,151 @@
+import crypto from 'node:crypto';
+import { ERROR_CODES } from '../protocol/schema.js';
+
+const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+/**
+ * Generates an 8-character single-use pairing code formatted as XXXX-XXXX.
+ */
+export function generatePairingCode() {
+  let raw = '';
+  for (let i = 0; i < 8; i++) {
+    raw += CODE_ALPHABET[crypto.randomInt(0, CODE_ALPHABET.length)];
+  }
+  return `${raw.slice(0, 4)}-${raw.slice(4)}`;
+}
+
+export function generateNonce() {
+  return crypto.randomBytes(32).toString('hex');
+}
+
+export function generateSessionToken() {
+  return crypto.randomBytes(32).toString('hex');
+}
+
+export function deriveSessionSecret(sessionToken) {
+  return crypto.createHash('sha256').update(sessionToken, 'utf8').digest('hex');
+}
+
+export function computeAuthHmac(secret, nonce, deviceId, serverTs) {
+  const payload = `${nonce}:${deviceId}:${serverTs}`;
+  return crypto.createHmac('sha256', Buffer.from(secret, 'utf8')).update(payload, 'utf8').digest('hex');
+}
+
+/**
+ * Constant-time verification of a hex-encoded HMAC-SHA256 signature.
+ */
+export function verifyAuthHmac(secret, nonce, deviceId, serverTs, receivedHex) {
+  if (typeof secret !== 'string' || secret.length === 0) return false;
+  if (typeof receivedHex !== 'string' || !/^[0-9a-fA-F]{64}$/.test(receivedHex)) return false;
+
+  const expectedBuf = Buffer.from(computeAuthHmac(secret, nonce, deviceId, serverTs), 'hex');
+  const receivedBuf = Buffer.from(receivedHex.toLowerCase(), 'hex');
+  if (expectedBuf.length !== receivedBuf.length) return false;
+  return crypto.timingSafeEqual(expectedBuf, receivedBuf);
+}
+
+/**
+ * Manages single-use pairing code verification, ephemeral session token rotation,
+ * and failed-attempt rate-limit backoff.
+ */
+export class AuthManager {
+  constructor({ pairingCode = generatePairingCode(), maxChallengeAgeSec = 15 } = {}) {
+    this.pairingCode = pairingCode;
+    this.pairingCodeUsed = false;
+    this.sessionToken = null;
+    this.sessionSecret = null;
+    this.pairedDeviceId = null;
+    this.maxChallengeAgeSec = maxChallengeAgeSec;
+    this.failedAttempts = 0;
+    this.blockedUntilMs = 0;
+  }
+
+  getPairingCode() {
+    return this.pairingCodeUsed ? null : this.pairingCode;
+  }
+
+  createChallenge(nowSec = Math.floor(Date.now() / 1000)) {
+    return {
+      type: 'auth_challenge',
+      nonce: generateNonce(),
+      serverTs: nowSec,
+    };
+  }
+
+  getBackoffRemainingMs(nowMs = Date.now()) {
+    return Math.max(0, this.blockedUntilMs - nowMs);
+  }
+
+  verifyResponse(challenge, response, nowMs = Date.now()) {
+    const remaining = this.getBackoffRemainingMs(nowMs);
+    if (remaining > 0) {
+      return {
+        ok: false,
+        code: ERROR_CODES.ERR_AUTH_FAILED,
+        message: `Too many failed auth attempts. Retry in ${remaining}ms.`,
+        retryAfterMs: remaining,
+      };
+    }
+
+    if (!challenge || !response || typeof response.deviceId !== 'string' || !response.deviceId) {
+      return this.#recordFailure(nowMs, 'Missing deviceId or challenge context.');
+    }
+
+    const nowSec = Math.floor(nowMs / 1000);
+    if (Math.abs(nowSec - challenge.serverTs) > this.maxChallengeAgeSec) {
+      return this.#recordFailure(nowMs, 'Authentication challenge expired.');
+    }
+
+    // Check active session secret first for seamless reconnects of the paired device
+    if (
+      this.sessionSecret &&
+      this.pairedDeviceId === response.deviceId &&
+      verifyAuthHmac(this.sessionSecret, challenge.nonce, response.deviceId, challenge.serverTs, response.hmac)
+    ) {
+      this.failedAttempts = 0;
+      this.blockedUntilMs = 0;
+      return {
+        ok: true,
+        reauthenticated: true,
+        sessionToken: this.sessionToken,
+      };
+    }
+
+    // Check single-use pairing code if not yet consumed
+    if (
+      !this.pairingCodeUsed &&
+      verifyAuthHmac(this.pairingCode, challenge.nonce, response.deviceId, challenge.serverTs, response.hmac)
+    ) {
+      this.pairingCodeUsed = true;
+      this.pairedDeviceId = response.deviceId;
+      this.sessionToken = generateSessionToken();
+      this.sessionSecret = deriveSessionSecret(this.sessionToken);
+      this.failedAttempts = 0;
+      this.blockedUntilMs = 0;
+      return {
+        ok: true,
+        reauthenticated: false,
+        sessionToken: this.sessionToken,
+      };
+    }
+
+    const reason = this.pairingCodeUsed
+      ? 'Invalid session credentials or pairing code already consumed.'
+      : 'Invalid HMAC signature.';
+    return this.#recordFailure(nowMs, reason);
+  }
+
+  #recordFailure(nowMs, message) {
+    this.failedAttempts += 1;
+    if (this.failedAttempts >= 3) {
+      const backoffMs = Math.min(30_000, 1000 * 2 ** (this.failedAttempts - 3));
+      this.blockedUntilMs = nowMs + backoffMs;
+    }
+    return {
+      ok: false,
+      code: ERROR_CODES.ERR_AUTH_FAILED,
+      message,
+      retryAfterMs: this.getBackoffRemainingMs(nowMs),
+    };
+  }
+}

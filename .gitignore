@@ -1,0 +1,33 @@
+# Node.js / CLI runtime
+node_modules/
+.droidpilot/
+screenshots_droidC/
+audio_droidC/
+files_droidC/
+*.tar.gz
+*.tgz
+
+# Environment & secrets
+.env
+.env.*
+*.keystore
+*.jks
+*.p12
+*.pem
+keystore.properties
+
+# Android / Gradle
+android/.gradle/
+android/build/
+android/app/build/
+android/**/build/
+android/local.properties
+android/.kotlin/
+
+# IDE & OS
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
+*.log

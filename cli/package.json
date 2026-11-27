@@ -1,0 +1,28 @@
+{
+  "name": "droidpilot",
+  "version": "0.1.0",
+  "description": "Zero-dependency remote Android automation bridge CLI for AI coding agents and developers.",
+  "type": "module",
+  "main": "./src/config.js",
+  "bin": {
+    "droidpilot": "./bin/droidpilot.js",
+    "droidc": "./bin/droidpilot.js"
+  },
+  "scripts": {
+    "check": "find . -name '*.js' -not -path './node_modules/*' -print0 | xargs -0 -n1 node --check",
+    "test": "node --test test/*.test.js"
+  },
+  "keywords": [
+    "android",
+    "automation",
+    "accessibility",
+    "ai-agent",
+    "websocket",
+    "cli"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {}
+}
