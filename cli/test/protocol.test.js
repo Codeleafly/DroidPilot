@@ -56,6 +56,14 @@ test('validateCommandParams validates valid commands and rejects invalid paramet
   assert.throws(() => validateCommandParams('key', { key: 'ALT_F4' }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
   assert.throws(() => validateCommandParams('audio', { durationSec: 99 }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
   assert.throws(() => validateCommandParams('clipboard', { action: 'set' }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
+  assert.throws(() => validateCommandParams('gesture', { strokes: [{ points: [[-1, 10]] }] }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
+  assert.throws(
+    () => validateCommandParams('gesture', { strokes: [{ points: [[10, 10]], startMs: 40_000, durationMs: 30_000 }] }),
+    (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD,
+  );
+  assert.throws(() => validateCommandParams('launch', { component: 'no.slash' }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
+  assert.throws(() => validateCommandParams('open_url', { url: 'example.com' }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
+  assert.throws(() => validateCommandParams('files.read', { path: 'bad\0file.txt' }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
 });
 
 test('validateWsMessage and validateIpcRequest validate shapes cleanly', () => {

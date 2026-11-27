@@ -82,6 +82,7 @@ class PilotWsClient(
 
     private val incomingChunks = ConcurrentHashMap<String, MutableMap<Int, ByteArray>>()
     private val incomingTotals = ConcurrentHashMap<String, Int>()
+    private val incomingExpectedSha = ConcurrentHashMap<String, String>()
 
     private fun getOrCreateDeviceId(): String {
         val prefs = context.getSharedPreferences("droidpilot_device", Context.MODE_PRIVATE)
@@ -125,10 +126,12 @@ class PilotWsClient(
         shouldStayConnected = false
         reconnectJob?.cancel()
         reconnectJob = null
-        webSocket?.close(1000, "User disconnected")
+        val oldWs = webSocket
         webSocket = null
+        oldWs?.close(1000, "User disconnected")
         incomingChunks.clear()
         incomingTotals.clear()
+        incomingExpectedSha.clear()
         if (clearCredentials) {
             pairingSecret = null
             sessionToken = null
@@ -185,7 +188,8 @@ class PilotWsClient(
     fun getUploadedBytes(id: String): ByteArray? {
         val map = incomingChunks.remove(id) ?: return null
         val total = incomingTotals.remove(id) ?: map.size
-        if (map.size < total) return null
+        val expectedSha = incomingExpectedSha.remove(id)
+        if (total <= 0 || map.size < total) return null
         val ordered = (0 until total).mapNotNull { map[it] }
         if (ordered.size < total) return null
         val totalSize = ordered.sumOf { it.size }
@@ -194,6 +198,12 @@ class PilotWsClient(
         for (chunk in ordered) {
             System.arraycopy(chunk, 0, out, offset, chunk.size)
             offset += chunk.size
+        }
+        if (!expectedSha.isNullOrBlank()) {
+            val actualSha = HmacAuth.sha256Hex(out)
+            require(actualSha == expectedSha.lowercase()) {
+                "Uploaded payload SHA-256 checksum mismatch."
+            }
         }
         return out
     }
@@ -210,6 +220,7 @@ class PilotWsClient(
             request,
             object : WebSocketListener() {
                 override fun onOpen(ws: WebSocket, response: Response) {
+                    if (ws !== webSocket) return
                     _status.value = ConnectionUiStatus(
                         state = ConnectionState.AUTHENTICATING,
                         host = hostLabel,
@@ -217,10 +228,12 @@ class PilotWsClient(
                 }
 
                 override fun onMessage(ws: WebSocket, text: String) {
+                    if (ws !== webSocket) return
                     handleTextMessage(ws, text)
                 }
 
                 override fun onMessage(ws: WebSocket, bytes: ByteString) {
+                    if (ws !== webSocket) return
                     handleBinaryMessage(bytes.toByteArray())
                 }
 
@@ -229,11 +242,11 @@ class PilotWsClient(
                 }
 
                 override fun onClosed(ws: WebSocket, code: Int, reason: String) {
-                    handleSocketTerminated(code, reason)
+                    handleSocketTerminated(ws, code, reason)
                 }
 
                 override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
-                    handleSocketTerminated(1006, t.message ?: "Connection failed")
+                    handleSocketTerminated(ws, 1006, t.message ?: "Connection failed")
                 }
             },
         )
@@ -301,8 +314,16 @@ class PilotWsClient(
                 val id = envelope.id ?: return
                 val command = envelope.command ?: return
                 val params = envelope.params ?: kotlinx.serialization.json.JsonObject(emptyMap())
-                val uploaded = getUploadedBytes(id)
+                val uploadedResult = runCatching { getUploadedBytes(id) }
                 scope.launch {
+                    val uploaded = uploadedResult.getOrElse { err ->
+                        sendCommandResponse(
+                            id = id,
+                            ok = false,
+                            error = CmdErrorDto(ErrorCodes.ERR_INVALID_PAYLOAD, err.message ?: "Invalid upload payload"),
+                        )
+                        return@launch
+                    }
                     onCommandRequest(id, command, params, uploaded)
                 }
             }
@@ -311,14 +332,23 @@ class PilotWsClient(
 
     private fun handleBinaryMessage(raw: ByteArray) {
         val decoded = runCatching { BinaryFrameCodec.decode(raw) }.getOrNull() ?: return
-        val id = decoded.metadata.id
-        incomingTotals[id] = decoded.metadata.totalChunks
+        val meta = decoded.metadata
+        if (meta.chunkIndex < 0 || meta.totalChunks < 1 || meta.chunkIndex >= meta.totalChunks) return
+        val id = meta.id
+        incomingTotals[id] = meta.totalChunks
+        if (!meta.sha256.isNullOrBlank()) {
+            incomingExpectedSha[id] = meta.sha256
+        }
         val map = incomingChunks.getOrPut(id) { ConcurrentHashMap() }
-        map[decoded.metadata.chunkIndex] = decoded.payload
+        map[meta.chunkIndex] = decoded.payload
     }
 
-    private fun handleSocketTerminated(code: Int, reason: String) {
+    private fun handleSocketTerminated(ws: WebSocket, code: Int, reason: String) {
+        if (ws !== webSocket) return
         webSocket = null
+        incomingChunks.clear()
+        incomingTotals.clear()
+        incomingExpectedSha.clear()
         if (!shouldStayConnected || code == 4001 || code == 4003) {
             shouldStayConnected = false
             val currentErr = _status.value.errorMessage

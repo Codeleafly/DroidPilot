@@ -49,7 +49,10 @@ class FlavorStorageImpl : StorageBridge {
     override fun onTreeUriGranted(context: Context, intent: Intent?): Boolean {
         val uri = intent?.data ?: return false
         val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-        context.contentResolver.takePersistableUriPermission(uri, flags)
+        val persisted = runCatching {
+            context.contentResolver.takePersistableUriPermission(uri, flags)
+        }.isSuccess
+        if (!persisted) return false
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_TREE_URI, uri.toString())
@@ -75,6 +78,7 @@ class FlavorStorageImpl : StorageBridge {
     private fun traverse(root: DocumentFile, segments: List<String>, createDirs: Boolean): DocumentFile? {
         var current: DocumentFile = root
         for (segment in segments) {
+            if (!current.isDirectory) return null
             val child = current.findFile(segment)
             if (child != null) {
                 current = child
@@ -127,13 +131,19 @@ class FlavorStorageImpl : StorageBridge {
             ?: throw FileNotFoundException("Unable to create parent directories in SAF root.")
         val fileName = segments.last()
         val existing = parent.findFile(fileName)
+        if (existing != null && existing.isDirectory) {
+            throw FileNotFoundException("Target path is a directory: $relativePath")
+        }
         val target = existing ?: parent.createFile("application/octet-stream", fileName)
             ?: throw FileNotFoundException("Unable to create SAF file: $fileName")
 
-        context.contentResolver.openOutputStream(target.uri, "wt")?.use { out ->
+        val stream = runCatching { context.contentResolver.openOutputStream(target.uri, "wt") }.getOrNull()
+            ?: context.contentResolver.openOutputStream(target.uri, "w")
+            ?: throw FileNotFoundException("Unable to open SAF output stream for: $fileName")
+        stream.use { out ->
             out.write(bytes)
             out.flush()
-        } ?: throw FileNotFoundException("Unable to open SAF output stream for: $fileName")
+        }
         return bytes.size.toLong()
     }
 

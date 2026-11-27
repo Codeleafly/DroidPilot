@@ -27,11 +27,13 @@ object GestureEngine {
     private const val MAX_STROKE_DURATION_MS = 60_000L
 
     fun clampX(x: Float, screenWidth: Int): Float {
+        if (!x.isFinite()) return 0f
         val maxX = max(0, screenWidth - 1).toFloat()
         return min(max(0f, x), maxX)
     }
 
     fun clampY(y: Float, screenHeight: Int): Float {
+        if (!y.isFinite()) return 0f
         val maxY = max(0, screenHeight - 1).toFloat()
         return min(max(0f, y), maxY)
     }
@@ -54,12 +56,15 @@ object GestureEngine {
 
         val startHalf: Double
         val endHalf: Double
-        if (clampedScale >= 1.0) {
-            startHalf = max(20.0, halfDiagonal / clampedScale)
-            endHalf = halfDiagonal
+        if (clampedScale > 1.0) {
+            endHalf = max(24.0, halfDiagonal)
+            startHalf = min(endHalf - 4.0, max(10.0, endHalf / clampedScale))
+        } else if (clampedScale < 1.0) {
+            startHalf = max(24.0, halfDiagonal)
+            endHalf = min(startHalf - 4.0, max(10.0, startHalf * clampedScale))
         } else {
-            startHalf = halfDiagonal
-            endHalf = max(20.0, halfDiagonal * clampedScale)
+            startHalf = max(20.0, halfDiagonal)
+            endHalf = startHalf
         }
 
         val cx = centerX.toDouble()
@@ -167,16 +172,24 @@ object GestureEngine {
             require(spec.points.isNotEmpty()) { "Each stroke must contain at least one [x, y] point." }
             val path = Path()
             val first = spec.points.first()
+            require(first.size == 2 && first[0].isFinite() && first[1].isFinite()) {
+                "Each point must be a finite [x, y] pair."
+            }
             path.moveTo(clampX(first[0], screenWidth), clampY(first[1], screenHeight))
             for (i in 1 until spec.points.size) {
                 val pt = spec.points[i]
+                require(pt.size == 2 && pt[0].isFinite() && pt[1].isFinite()) {
+                    "Each point must be a finite [x, y] pair."
+                }
                 path.lineTo(clampX(pt[0], screenWidth), clampY(pt[1], screenHeight))
             }
+            val safeStart = spec.startMs.coerceIn(0L, MAX_STROKE_DURATION_MS - 1L)
+            val safeDuration = spec.durationMs.coerceIn(MIN_STROKE_DURATION_MS, MAX_STROKE_DURATION_MS - safeStart)
             builder.addStroke(
                 GestureDescription.StrokeDescription(
                     path,
-                    spec.startMs.coerceIn(0L, MAX_STROKE_DURATION_MS),
-                    spec.durationMs.coerceIn(MIN_STROKE_DURATION_MS, MAX_STROKE_DURATION_MS),
+                    safeStart,
+                    safeDuration,
                 ),
             )
         }

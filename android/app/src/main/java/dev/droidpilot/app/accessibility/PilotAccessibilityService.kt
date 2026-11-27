@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -73,9 +74,10 @@ class PilotAccessibilityService : AccessibilityService() {
     fun performNamedGlobalAction(key: String): Boolean {
         val normalized = key.uppercase()
         if (normalized == "ENTER") {
-            val focused = findFocusNode(rootInActiveWindow)
-            if (focused != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                if (focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)) {
+            val root = rootInActiveWindow
+            val target = findFocusNode(root) ?: root?.let { findFirstEditable(it) }
+            if (target != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                if (target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)) {
                     return true
                 }
             }
@@ -98,12 +100,12 @@ class PilotAccessibilityService : AccessibilityService() {
         val target = findFocusNode(root) ?: findFirstEditable(root) ?: return false
 
         target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-        val payloadText = if (clear) {
-            text
+        val existingText = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && target.isShowingHintText) {
+            ""
         } else {
-            val existing = target.text?.toString().orEmpty()
-            existing + text
+            target.text?.toString().orEmpty()
         }
+        val payloadText = if (clear) text else existingText + text
 
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, payloadText)
@@ -118,7 +120,13 @@ class PilotAccessibilityService : AccessibilityService() {
                     val emptyArgs = Bundle().apply {
                         putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
                     }
-                    target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, emptyArgs)
+                    if (!target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, emptyArgs) && existingText.isNotEmpty()) {
+                        val selArgs = Bundle().apply {
+                            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
+                            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, existingText.length)
+                        }
+                        target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+                    }
                 }
                 clipboard.setPrimaryClip(ClipData.newPlainText("droidpilot_input", text))
                 applied = target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
@@ -134,42 +142,52 @@ class PilotAccessibilityService : AccessibilityService() {
     @RequiresApi(Build.VERSION_CODES.R)
     suspend fun captureScreenshotPng(): ByteArray {
         return suspendCancellableCoroutine { cont ->
-            takeScreenshot(
-                Display.DEFAULT_DISPLAY,
-                screenshotExecutor,
-                object : TakeScreenshotCallback {
-                    override fun onSuccess(screenshot: ScreenshotResult) {
-                        val hwBuffer = screenshot.hardwareBuffer
-                        try {
-                            val wrapped = Bitmap.wrapHardwareBuffer(hwBuffer, screenshot.colorSpace)
-                                ?: error("Failed to wrap screenshot hardware buffer")
-                            val soft = wrapped.copy(Bitmap.Config.ARGB_8888, false)
-                            wrapped.recycle()
-                            val bytes = try {
-                                ByteArrayOutputStream().use { out ->
-                                    soft.compress(Bitmap.CompressFormat.PNG, 100, out)
-                                    out.toByteArray()
+            try {
+                takeScreenshot(
+                    Display.DEFAULT_DISPLAY,
+                    screenshotExecutor,
+                    object : TakeScreenshotCallback {
+                        override fun onSuccess(screenshot: ScreenshotResult) {
+                            val hwBuffer = screenshot.hardwareBuffer
+                            try {
+                                val wrapped = Bitmap.wrapHardwareBuffer(hwBuffer, screenshot.colorSpace)
+                                    ?: error("Failed to wrap screenshot hardware buffer")
+                                val soft = try {
+                                    wrapped.copy(Bitmap.Config.ARGB_8888, false)
+                                        ?: error("Failed to copy screenshot bitmap")
+                                } finally {
+                                    wrapped.recycle()
                                 }
+                                val bytes = try {
+                                    ByteArrayOutputStream().use { out ->
+                                        soft.compress(Bitmap.CompressFormat.PNG, 100, out)
+                                        out.toByteArray()
+                                    }
+                                } finally {
+                                    soft.recycle()
+                                }
+                                if (cont.isActive) cont.resume(bytes)
+                            } catch (t: Throwable) {
+                                if (cont.isActive) cont.resumeWithException(t)
                             } finally {
-                                soft.recycle()
+                                hwBuffer.close()
                             }
-                            if (cont.isActive) cont.resume(bytes)
-                        } catch (t: Throwable) {
-                            if (cont.isActive) cont.resumeWithException(t)
-                        } finally {
-                            hwBuffer.close()
                         }
-                    }
 
-                    override fun onFailure(errorCode: Int) {
-                        if (cont.isActive) {
-                            cont.resumeWithException(
-                                IllegalStateException("AccessibilityService.takeScreenshot failed with code $errorCode"),
-                            )
+                        override fun onFailure(errorCode: Int) {
+                            if (cont.isActive) {
+                                cont.resumeWithException(
+                                    IllegalStateException("AccessibilityService.takeScreenshot failed with code $errorCode"),
+                                )
+                            }
                         }
-                    }
-                },
-            )
+                    },
+                )
+            } catch (e: RejectedExecutionException) {
+                if (cont.isActive) {
+                    cont.resumeWithException(IllegalStateException("AccessibilityService screenshot executor unavailable.", e))
+                }
+            }
         }
     }
 

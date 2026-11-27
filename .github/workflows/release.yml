@@ -34,7 +34,7 @@ jobs:
 
       - name: Lint and test Android
         working-directory: android
-        run: gradle :app:lintGithubDebug :app:testGithubDebugUnitTest :app:testPlayDebugUnitTest --no-daemon
+        run: gradle :app:lintGithubDebug :app:lintPlayDebug :app:testGithubDebugUnitTest :app:testPlayDebugUnitTest --no-daemon
 
   build-and-release:
     needs: verify

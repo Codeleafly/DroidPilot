@@ -11,12 +11,22 @@ export async function readDaemonState(stateDir = getStateDir()) {
     const raw = await fs.readFile(statePath, 'utf8');
     return JSON.parse(raw);
   } catch (err) {
-    if (err.code === 'ENOENT') return null;
+    if (err.code === 'ENOENT' || err instanceof SyntaxError) return null;
     throw err;
   }
 }
 
-function connectSocket(state) {
+export function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === 'EPERM';
+  }
+}
+
+export function connectIpcSocket(state) {
   return new Promise((resolve, reject) => {
     const socket = state.ipcSocketPath
       ? net.createConnection(state.ipcSocketPath)
@@ -60,8 +70,14 @@ export async function sendIpcCommand({
 
   let socket;
   try {
-    socket = await connectSocket(state);
+    socket = await connectIpcSocket(state);
   } catch (err) {
+    if (!isPidAlive(state.pid)) {
+      await fs.rm(getDaemonStatePath(stateDir), { force: true }).catch(() => {});
+      if (state.ipcSocketPath) {
+        await fs.rm(state.ipcSocketPath, { force: true }).catch(() => {});
+      }
+    }
     return {
       ok: false,
       error: {
@@ -98,7 +114,7 @@ export async function sendIpcCommand({
       socket,
       (msg) => {
         if (msg.id && msg.id !== reqId) return;
-        const binary = msg.binaryBase64 ? Buffer.from(msg.binaryBase64, 'base64') : null;
+        const binary = typeof msg.binaryBase64 === 'string' ? Buffer.from(msg.binaryBase64, 'base64') : null;
         done({
           ok: Boolean(msg.ok),
           data: msg.data ?? null,
@@ -135,7 +151,7 @@ export async function sendIpcCommand({
       action,
       params,
       timeoutMs,
-      binaryBase64: binaryBuffer ? binaryBuffer.toString('base64') : undefined,
+      binaryBase64: binaryBuffer !== null && binaryBuffer !== undefined ? Buffer.from(binaryBuffer).toString('base64') : undefined,
       binaryKind,
       binaryMime,
     });

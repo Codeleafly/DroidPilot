@@ -208,12 +208,26 @@ export function validateCommandParams(command, params = {}) {
           throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `Stroke[${idx}] requires non-empty "points" array.`);
         }
         for (const pt of stroke.points) {
-          if (!Array.isArray(pt) || pt.length !== 2 || !Number.isFinite(pt[0]) || !Number.isFinite(pt[1])) {
+          if (
+            !Array.isArray(pt) ||
+            pt.length !== 2 ||
+            !Number.isFinite(pt[0]) ||
+            !Number.isFinite(pt[1]) ||
+            pt[0] < 0 ||
+            pt[0] > 100_000 ||
+            pt[1] < 0 ||
+            pt[1] > 100_000
+          ) {
             throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `Stroke[${idx}] contains invalid [x, y] point.`);
           }
         }
-        if (stroke.startMs !== undefined) assertInt(stroke.startMs, `strokes[${idx}].startMs`, 0, 60_000);
+        const startMs = stroke.startMs ?? 0;
+        const durationMs = stroke.durationMs ?? 300;
+        if (stroke.startMs !== undefined) assertInt(stroke.startMs, `strokes[${idx}].startMs`, 0, 59_999);
         if (stroke.durationMs !== undefined) assertInt(stroke.durationMs, `strokes[${idx}].durationMs`, 1, 60_000);
+        if (startMs + durationMs > 60_000) {
+          throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `Stroke[${idx}] startMs + durationMs exceeds 60000ms.`);
+        }
       }
       break;
     }
@@ -233,14 +247,30 @@ export function validateCommandParams(command, params = {}) {
       break;
     }
     case 'launch': {
-      if (!params.packageName && !params.component) {
-        throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'launch requires "packageName" or "component".');
+      const hasPkg = typeof params.packageName === 'string' && params.packageName.trim().length > 0;
+      const hasComp = typeof params.component === 'string' && params.component.trim().length > 0;
+      if (!hasPkg && !hasComp) {
+        throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'launch requires non-empty "packageName" or "component".');
+      }
+      if (params.packageName != null && typeof params.packageName !== 'string') {
+        throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, '"packageName" must be a string.');
+      }
+      if (params.component != null && (typeof params.component !== 'string' || !params.component.includes('/'))) {
+        throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, '"component" must be in "<package>/<activity>" format.');
       }
       break;
     }
     case 'open_url': {
       if (typeof params.url !== 'string' || params.url.trim().length === 0) {
         throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'open_url requires non-empty "url".');
+      }
+      try {
+        const parsed = new URL(params.url.trim());
+        if (!parsed.protocol) {
+          throw new Error('missing scheme');
+        }
+      } catch {
+        throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `Invalid URL "${params.url}". Include a scheme such as https://`);
       }
       break;
     }
@@ -255,8 +285,8 @@ export function validateCommandParams(command, params = {}) {
     case 'files.ls':
     case 'files.read':
     case 'files.mkdir': {
-      if (typeof params.path !== 'string') {
-        throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, '"path" must be a string.');
+      if (typeof params.path !== 'string' || params.path.includes('\0')) {
+        throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, '"path" must be a valid string.');
       }
       if (command !== 'files.ls' && params.path.trim().length === 0) {
         throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, '"path" must not be empty.');
@@ -264,8 +294,8 @@ export function validateCommandParams(command, params = {}) {
       break;
     }
     case 'files.write': {
-      if (typeof params.path !== 'string' || params.path.trim().length === 0) {
-        throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'files.write requires non-empty "path".');
+      if (typeof params.path !== 'string' || params.path.includes('\0') || params.path.trim().length === 0) {
+        throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'files.write requires non-empty valid "path".');
       }
       break;
     }

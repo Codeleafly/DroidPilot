@@ -12,7 +12,9 @@ import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.util.DisplayMetrics
+import android.view.Display
 import android.view.Surface
 import android.view.WindowManager
 import dev.droidpilot.app.accessibility.PilotAccessibilityService
@@ -25,6 +27,7 @@ import kotlinx.coroutines.withTimeout
 import java.io.ByteArrayOutputStream
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.math.min
 
 data class CapturedScreen(
     val pngBytes: ByteArray,
@@ -43,7 +46,7 @@ object ScreenCaptureManager {
     fun setProjectionGrant(context: Context, resultCode: Int, data: Intent) {
         releaseProjection()
         val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        val proj = mgr.getMediaProjection(resultCode, data)
+        val proj = runCatching { mgr.getMediaProjection(resultCode, data) }.getOrNull()
         proj?.registerCallback(
             object : MediaProjection.Callback() {
                 override fun onStop() {
@@ -51,7 +54,7 @@ object ScreenCaptureManager {
                     _hasProjection.value = false
                 }
             },
-            null,
+            Handler(Looper.getMainLooper()),
         )
         mediaProjection = proj
         _hasProjection.value = proj != null
@@ -60,7 +63,7 @@ object ScreenCaptureManager {
     fun getActiveProjection(): MediaProjection? = mediaProjection
 
     fun releaseProjection() {
-        mediaProjection?.stop()
+        runCatching { mediaProjection?.stop() }
         mediaProjection = null
         _hasProjection.value = false
     }
@@ -68,15 +71,12 @@ object ScreenCaptureManager {
     @Suppress("DEPRECATION")
     fun getScreenInfo(context: Context): ScreenInfo {
         val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
         val densityDpi = context.resources.displayMetrics.densityDpi
-        val rotation = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            context.display?.rotation ?: Surface.ROTATION_0
-        } else {
-            wm.defaultDisplay.rotation
-        }
 
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val bounds = wm.currentWindowMetrics.bounds
+            val rotation = dm?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
+            val bounds = wm.maximumWindowMetrics.bounds
             ScreenInfo(
                 width = bounds.width(),
                 height = bounds.height(),
@@ -84,6 +84,7 @@ object ScreenCaptureManager {
                 rotation = rotation,
             )
         } else {
+            val rotation = wm.defaultDisplay.rotation
             val metrics = DisplayMetrics()
             wm.defaultDisplay.getRealMetrics(metrics)
             ScreenInfo(
@@ -113,7 +114,7 @@ object ScreenCaptureManager {
             }
             val service = accessibilityService
                 ?: throw IllegalStateException("AccessibilityService is disabled.")
-            val png = service.captureScreenshotPng()
+            val png = withTimeout(10_000L) { service.captureScreenshotPng() }
             return CapturedScreen(pngBytes = png, method = "accessibility", screen = screen)
         }
 
@@ -124,37 +125,55 @@ object ScreenCaptureManager {
     }
 
     private suspend fun captureViaProjection(projection: MediaProjection, screen: ScreenInfo): ByteArray {
+        val width = screen.width.coerceAtLeast(1)
+        val height = screen.height.coerceAtLeast(1)
+        val densityDpi = screen.densityDpi.coerceAtLeast(1)
         val thread = HandlerThread("DroidPilotProjection").apply { start() }
         val handler = Handler(thread.looper)
-        val reader = ImageReader.newInstance(screen.width, screen.height, PixelFormat.RGBA_8888, 2)
+        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
         var virtualDisplay: VirtualDisplay? = null
 
         return try {
             withTimeout(5_000L) {
                 suspendCancellableCoroutine { cont ->
                     reader.setOnImageAvailableListener({ r ->
-                        val image = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+                        val image = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
+                        if (!cont.isActive) {
+                            image.close()
+                            return@setOnImageAvailableListener
+                        }
                         try {
                             val plane = image.planes[0]
                             val buffer = plane.buffer
-                            val pixelStride = plane.pixelStride
+                            val pixelStride = plane.pixelStride.coerceAtLeast(1)
                             val rowStride = plane.rowStride
-                            val rowPadding = rowStride - pixelStride * screen.width
+                            val rowPadding = (rowStride - pixelStride * width).coerceAtLeast(0)
+                            val paddedWidth = width + rowPadding / pixelStride
 
                             val paddedBitmap = Bitmap.createBitmap(
-                                screen.width + rowPadding / pixelStride,
-                                screen.height,
+                                paddedWidth,
+                                height,
                                 Bitmap.Config.ARGB_8888,
                             )
                             paddedBitmap.copyPixelsFromBuffer(buffer)
-                            val cropped = Bitmap.createBitmap(paddedBitmap, 0, 0, screen.width, screen.height)
-                            paddedBitmap.recycle()
-
-                            val bytes = ByteArrayOutputStream().use { out ->
-                                cropped.compress(Bitmap.CompressFormat.PNG, 100, out)
-                                out.toByteArray()
+                            val finalBitmap = if (paddedWidth == width) {
+                                paddedBitmap
+                            } else {
+                                val cropW = min(paddedBitmap.width, width)
+                                val cropH = min(paddedBitmap.height, height)
+                                Bitmap.createBitmap(paddedBitmap, 0, 0, cropW, cropH).also {
+                                    paddedBitmap.recycle()
+                                }
                             }
-                            cropped.recycle()
+
+                            val bytes = try {
+                                ByteArrayOutputStream().use { out ->
+                                    finalBitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                                    out.toByteArray()
+                                }
+                            } finally {
+                                finalBitmap.recycle()
+                            }
                             r.setOnImageAvailableListener(null, null)
                             if (cont.isActive) cont.resume(bytes)
                         } catch (t: Throwable) {
@@ -164,21 +183,38 @@ object ScreenCaptureManager {
                         }
                     }, handler)
 
-                    virtualDisplay = projection.createVirtualDisplay(
-                        "DroidPilotCapture",
-                        screen.width,
-                        screen.height,
-                        screen.densityDpi,
-                        DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                        reader.surface,
-                        null,
-                        handler,
-                    )
+                    try {
+                        virtualDisplay = projection.createVirtualDisplay(
+                            "DroidPilotCapture",
+                            width,
+                            height,
+                            densityDpi,
+                            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                            reader.surface,
+                            null,
+                            handler,
+                        )
+                    } catch (se: SecurityException) {
+                        releaseProjection()
+                        if (cont.isActive) {
+                            cont.resumeWithException(
+                                MediaProjectionRequiredException("MediaProjection expired or revoked; please re-grant Screen Capture."),
+                            )
+                        }
+                    } catch (ise: IllegalStateException) {
+                        releaseProjection()
+                        if (cont.isActive) {
+                            cont.resumeWithException(
+                                MediaProjectionRequiredException("MediaProjection is no longer active; please re-grant Screen Capture."),
+                            )
+                        }
+                    }
                 }
             }
         } finally {
-            virtualDisplay?.release()
-            reader.close()
+            runCatching { reader.setOnImageAvailableListener(null, null) }
+            runCatching { virtualDisplay?.release() }
+            runCatching { reader.close() }
             thread.quitSafely()
         }
     }

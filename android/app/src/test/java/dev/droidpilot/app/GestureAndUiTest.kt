@@ -44,6 +44,34 @@ class GestureAndUiTest {
     }
 
     @Test
+    fun pinchVectors_smallSpreadMaintainsCorrectZoomDirectionAndFiniteClamp() {
+        val zoomIn = GestureEngine.computePinchVectors(
+            centerX = 500,
+            centerY = 500,
+            scale = 2.0,
+            spread = 20,
+            screenWidth = 1080,
+            screenHeight = 2400,
+        )
+        assertTrue(zoomIn.finger1.endX < zoomIn.finger1.startX)
+        assertTrue(zoomIn.finger2.endX > zoomIn.finger2.startX)
+
+        val zoomOut = GestureEngine.computePinchVectors(
+            centerX = 500,
+            centerY = 500,
+            scale = 0.5,
+            spread = 20,
+            screenWidth = 1080,
+            screenHeight = 2400,
+        )
+        assertTrue(zoomOut.finger1.endX > zoomOut.finger1.startX)
+        assertTrue(zoomOut.finger2.endX < zoomOut.finger2.startX)
+
+        assertEquals(0f, GestureEngine.clampX(Float.NaN, 1080))
+        assertEquals(0f, GestureEngine.clampY(Float.POSITIVE_INFINITY, 2400))
+    }
+
+    @Test
     fun uiTreeSerializer_filtersInvisibleAndEmptyLayoutNodes() {
         val clickableNode = RawUiNode(
             text = "Wi-Fi",

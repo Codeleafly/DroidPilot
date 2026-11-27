@@ -6,12 +6,15 @@ const MAX_IPC_LINE_BYTES = 128 * 1024 * 1024;
 export function attachJsonLineReader(socket, onMessage, onError) {
   let chunks = [];
   let totalBytes = 0;
+  let poisoned = false;
 
   socket.on('data', (chunk) => {
+    if (poisoned) return;
     totalBytes += chunk.length;
     if (totalBytes > MAX_IPC_LINE_BYTES) {
       chunks = [];
       totalBytes = 0;
+      poisoned = true;
       onError?.(new Error('IPC message exceeds maximum size.'));
       return;
     }

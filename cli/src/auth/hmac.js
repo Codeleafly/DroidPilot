@@ -58,6 +58,15 @@ export class AuthManager {
     this.maxChallengeAgeSec = maxChallengeAgeSec;
     this.failedAttempts = 0;
     this.blockedUntilMs = 0;
+    this.usedNonces = new Set();
+  }
+
+  #markNonceUsed(nonce) {
+    this.usedNonces.add(nonce);
+    if (this.usedNonces.size > 2048) {
+      const oldest = this.usedNonces.values().next().value;
+      if (oldest !== undefined) this.usedNonces.delete(oldest);
+    }
   }
 
   getPairingCode() {
@@ -87,8 +96,20 @@ export class AuthManager {
       };
     }
 
-    if (!challenge || !response || typeof response.deviceId !== 'string' || !response.deviceId) {
+    if (
+      !challenge ||
+      typeof challenge.nonce !== 'string' ||
+      challenge.nonce.length === 0 ||
+      !Number.isInteger(challenge.serverTs) ||
+      !response ||
+      typeof response.deviceId !== 'string' ||
+      !response.deviceId
+    ) {
       return this.#recordFailure(nowMs, 'Missing deviceId or challenge context.');
+    }
+
+    if (this.usedNonces.has(challenge.nonce)) {
+      return this.#recordFailure(nowMs, 'Authentication challenge nonce already used.');
     }
 
     const nowSec = Math.floor(nowMs / 1000);
@@ -102,6 +123,7 @@ export class AuthManager {
       this.pairedDeviceId === response.deviceId &&
       verifyAuthHmac(this.sessionSecret, challenge.nonce, response.deviceId, challenge.serverTs, response.hmac)
     ) {
+      this.#markNonceUsed(challenge.nonce);
       this.failedAttempts = 0;
       this.blockedUntilMs = 0;
       return {
@@ -116,6 +138,7 @@ export class AuthManager {
       !this.pairingCodeUsed &&
       verifyAuthHmac(this.pairingCode, challenge.nonce, response.deviceId, challenge.serverTs, response.hmac)
     ) {
+      this.#markNonceUsed(challenge.nonce);
       this.pairingCodeUsed = true;
       this.pairedDeviceId = response.deviceId;
       this.sessionToken = generateSessionToken();

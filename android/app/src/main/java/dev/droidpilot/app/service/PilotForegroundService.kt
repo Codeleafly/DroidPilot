@@ -8,6 +8,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
@@ -22,6 +23,7 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
 import dev.droidpilot.app.BuildConfig
 import dev.droidpilot.app.MainActivity
 import dev.droidpilot.app.R
@@ -54,6 +56,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -67,6 +70,7 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import java.io.FileNotFoundException
 import java.time.Instant
 
 class PilotForegroundService : Service() {
@@ -130,6 +134,8 @@ class PilotForegroundService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private lateinit var wsClient: PilotWsClient
+    @Volatile
+    private var isForegroundStarted = false
 
     override fun onCreate() {
         super.onCreate()
@@ -141,7 +147,9 @@ class PilotForegroundService : Service() {
         serviceScope.launch {
             wsClient.status.collectLatest { st ->
                 _connectionStatus.value = st
-                updateNotification()
+                if (isForegroundStarted) {
+                    updateNotification()
+                }
                 if (st.state == ConnectionState.CONNECTED) {
                     pushDeviceStatus()
                 }
@@ -149,42 +157,63 @@ class PilotForegroundService : Service() {
         }
         serviceScope.launch {
             SafetyGate.isPaused.collectLatest {
-                updateNotification()
+                if (isForegroundStarted) {
+                    updateNotification()
+                }
                 pushDeviceStatus()
             }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        ensureForegroundStarted(withMediaProjection = false)
+        if (intent == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
 
-        when (intent?.action) {
+        when (intent.action) {
             ACTION_CONNECT -> {
+                startForegroundSafe(
+                    includeProjection = ScreenCaptureManager.hasProjection.value,
+                    includeMicIfGranted = true,
+                )
                 val url = intent.getStringExtra(EXTRA_URL).orEmpty()
                 val allowInsecure = intent.getBooleanExtra(EXTRA_ALLOW_INSECURE_WS, false)
                 wsClient.connect(url, allowInsecure)
             }
 
             ACTION_DISCONNECT -> {
-                wsClient.disconnect(clearCredentials = true)
-                ScreenCaptureManager.releaseProjection()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                shutdownService()
             }
 
             ACTION_TOGGLE_PAUSE -> {
                 val paused = SafetyGate.togglePaused()
+                if (paused) {
+                    SafetyGate.cancelPendingConfirmation()
+                    cancelConfirmationNotification()
+                }
                 SafetyGate.recordLog(if (paused) "Paused by user" else "Resumed by user", true)
+                if (isForegroundStarted) {
+                    updateNotification()
+                } else {
+                    stopSelf()
+                }
             }
 
             ACTION_GRANT_PROJECTION -> {
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
-                @Suppress("DEPRECATION")
-                val data = intent.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
+                val data = IntentCompat.getParcelableExtra(intent, EXTRA_RESULT_DATA, Intent::class.java)
                 if (resultCode == Activity.RESULT_OK && data != null) {
-                    ensureForegroundStarted(withMediaProjection = true)
+                    startForegroundSafe(
+                        includeProjection = true,
+                        includeMicIfGranted = true,
+                    )
                     ScreenCaptureManager.setProjectionGrant(this, resultCode, data)
-                    SafetyGate.recordLog("MediaProjection granted", true)
+                    val ok = ScreenCaptureManager.hasProjection.value
+                    SafetyGate.recordLog(if (ok) "MediaProjection granted" else "MediaProjection grant failed", ok)
+                } else if (!isForegroundStarted) {
+                    startForegroundSafe(includeProjection = false, includeMicIfGranted = false)
+                    stopSelf()
                 }
             }
 
@@ -192,11 +221,27 @@ class PilotForegroundService : Service() {
                 val confirmId = intent.getStringExtra(EXTRA_CONFIRM_ID).orEmpty()
                 val approved = intent.getBooleanExtra(EXTRA_CONFIRM_APPROVED, false)
                 SafetyGate.resolveConfirmation(confirmId, approved)
-                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                nm.cancel(CONFIRM_NOTIFICATION_ID)
+                cancelConfirmationNotification()
+                if (!isForegroundStarted) {
+                    stopSelf()
+                }
+            }
+
+            else -> {
+                if (!isForegroundStarted) {
+                    stopSelf()
+                }
             }
         }
-        return START_STICKY
+        return START_NOT_STICKY
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        SafetyGate.recordLog("Foreground service timeout reached; disconnecting", false)
+        shutdownService()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            super.onTimeout(startId, fgsType)
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -204,25 +249,73 @@ class PilotForegroundService : Service() {
     override fun onDestroy() {
         wsClient.disconnect(clearCredentials = true)
         ScreenCaptureManager.releaseProjection()
+        SafetyGate.cancelPendingConfirmation()
+        cancelConfirmationNotification()
+        _connectionStatus.value = ConnectionUiStatus()
+        isForegroundStarted = false
         serviceScope.cancel()
         super.onDestroy()
     }
 
-    private fun ensureForegroundStarted(withMediaProjection: Boolean) {
+    private fun shutdownService() {
+        wsClient.disconnect(clearCredentials = true)
+        ScreenCaptureManager.releaseProjection()
+        SafetyGate.cancelPendingConfirmation()
+        cancelConfirmationNotification()
+        _connectionStatus.value = ConnectionUiStatus()
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        isForegroundStarted = false
+        stopSelf()
+    }
+
+    private fun cancelConfirmationNotification() {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.cancel(CONFIRM_NOTIFICATION_ID)
+    }
+
+    private fun startForegroundSafe(includeProjection: Boolean, includeMicIfGranted: Boolean) {
         val notification = buildStatusNotification()
-        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            if (withMediaProjection) {
-                type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                    type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                }
-            }
-            type
-        } else {
-            0
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, 0)
+            isForegroundStarted = true
+            return
         }
-        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+
+        val micGranted = includeMicIfGranted &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+        var primaryType = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        if (includeProjection) {
+            primaryType = primaryType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        }
+        if (micGranted) {
+            primaryType = primaryType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        }
+
+        try {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, primaryType)
+            isForegroundStarted = true
+        } catch (se: SecurityException) {
+            // Retry without optional microphone/projection types if background eligibility was denied on API 34+
+            val fallbackType = if (includeProjection) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            }
+            try {
+                ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fallbackType)
+                isForegroundStarted = true
+            } catch (_: SecurityException) {
+                ServiceCompat.startForeground(
+                    this,
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                )
+                isForegroundStarted = true
+            }
+        }
     }
 
     private fun createNotificationChannels() {
@@ -434,6 +527,11 @@ class PilotForegroundService : Service() {
                         throw AccessibilityDisabledException()
                     }
                     val captured = ScreenCaptureManager.capturePng(this, method, acc)
+                    val elements = if (includeUi && acc != null) {
+                        acc.dumpUiTree(SafetyGate.includeNonInteractiveNodes.value)
+                    } else {
+                        emptyList()
+                    }
                     val sha256 = HmacAuth.sha256Hex(captured.pngBytes)
                     val totalChunks = wsClient.sendBinaryPayload(
                         id = id,
@@ -442,11 +540,6 @@ class PilotForegroundService : Service() {
                         bytes = captured.pngBytes,
                         sha256 = sha256,
                     )
-                    val elements = if (includeUi && acc != null) {
-                        acc.dumpUiTree(SafetyGate.includeNonInteractiveNodes.value)
-                    } else {
-                        emptyList()
-                    }
                     buildJsonObject {
                         put("timestamp", Instant.now().toString())
                         put("screen", ProtocolJson.json.encodeToJsonElement(captured.screen))
@@ -463,8 +556,8 @@ class PilotForegroundService : Service() {
                 "tap", "long_press" -> {
                     val acc = requireAccessibility()
                     val screen = ScreenCaptureManager.getScreenInfo(this)
-                    val x = params["x"]?.jsonPrimitive?.intOrNull ?: error("Missing x")
-                    val y = params["y"]?.jsonPrimitive?.intOrNull ?: error("Missing y")
+                    val x = params["x"]?.jsonPrimitive?.intOrNull ?: throw IllegalArgumentException("Missing x")
+                    val y = params["y"]?.jsonPrimitive?.intOrNull ?: throw IllegalArgumentException("Missing y")
                     val defaultDur = if (command == "long_press") 600L else 50L
                     val durationMs = params["durationMs"]?.jsonPrimitive?.longOrNull ?: defaultDur
                     val ok = GestureEngine.tap(acc, x, y, durationMs, screen.width, screen.height)
@@ -474,10 +567,10 @@ class PilotForegroundService : Service() {
                 "swipe" -> {
                     val acc = requireAccessibility()
                     val screen = ScreenCaptureManager.getScreenInfo(this)
-                    val x1 = params["x1"]?.jsonPrimitive?.intOrNull ?: error("Missing x1")
-                    val y1 = params["y1"]?.jsonPrimitive?.intOrNull ?: error("Missing y1")
-                    val x2 = params["x2"]?.jsonPrimitive?.intOrNull ?: error("Missing x2")
-                    val y2 = params["y2"]?.jsonPrimitive?.intOrNull ?: error("Missing y2")
+                    val x1 = params["x1"]?.jsonPrimitive?.intOrNull ?: throw IllegalArgumentException("Missing x1")
+                    val y1 = params["y1"]?.jsonPrimitive?.intOrNull ?: throw IllegalArgumentException("Missing y1")
+                    val x2 = params["x2"]?.jsonPrimitive?.intOrNull ?: throw IllegalArgumentException("Missing x2")
+                    val y2 = params["y2"]?.jsonPrimitive?.intOrNull ?: throw IllegalArgumentException("Missing y2")
                     val durationMs = params["durationMs"]?.jsonPrimitive?.longOrNull ?: 300L
                     val ok = GestureEngine.swipe(acc, x1, y1, x2, y2, durationMs, screen.width, screen.height)
                     buildJsonObject { put("dispatched", ok) }
@@ -486,9 +579,9 @@ class PilotForegroundService : Service() {
                 "pinch" -> {
                     val acc = requireAccessibility()
                     val screen = ScreenCaptureManager.getScreenInfo(this)
-                    val x = params["x"]?.jsonPrimitive?.intOrNull ?: error("Missing x")
-                    val y = params["y"]?.jsonPrimitive?.intOrNull ?: error("Missing y")
-                    val scale = params["scale"]?.jsonPrimitive?.doubleOrNull ?: error("Missing scale")
+                    val x = params["x"]?.jsonPrimitive?.intOrNull ?: throw IllegalArgumentException("Missing x")
+                    val y = params["y"]?.jsonPrimitive?.intOrNull ?: throw IllegalArgumentException("Missing y")
+                    val scale = params["scale"]?.jsonPrimitive?.doubleOrNull ?: throw IllegalArgumentException("Missing scale")
                     val spread = params["spread"]?.jsonPrimitive?.intOrNull ?: 250
                     val durationMs = params["durationMs"]?.jsonPrimitive?.longOrNull ?: 350L
                     val ok = GestureEngine.pinch(acc, x, y, scale, spread, durationMs, screen.width, screen.height)
@@ -498,7 +591,7 @@ class PilotForegroundService : Service() {
                 "gesture" -> {
                     val acc = requireAccessibility()
                     val screen = ScreenCaptureManager.getScreenInfo(this)
-                    val strokesJson = params["strokes"] as? JsonArray ?: error("Missing strokes")
+                    val strokesJson = params["strokes"] as? JsonArray ?: throw IllegalArgumentException("Missing strokes")
                     val strokes = ProtocolJson.json.decodeFromJsonElement<List<GestureStrokeSpec>>(strokesJson)
                     val ok = GestureEngine.customGesture(acc, strokes, screen.width, screen.height)
                     buildJsonObject { put("dispatched", ok); put("strokeCount", strokes.size) }
@@ -506,16 +599,18 @@ class PilotForegroundService : Service() {
 
                 "type" -> {
                     val acc = requireAccessibility()
-                    val text = params["text"]?.jsonPrimitive?.contentOrNull ?: error("Missing text")
+                    val text = params["text"]?.jsonPrimitive?.contentOrNull ?: throw IllegalArgumentException("Missing text")
                     val clear = params["clear"]?.jsonPrimitive?.booleanOrNull ?: false
                     val submit = params["submit"]?.jsonPrimitive?.booleanOrNull ?: false
-                    val ok = acc.typeText(text, clear, submit)
+                    val ok = withContext(Dispatchers.Main) {
+                        acc.typeText(text, clear, submit)
+                    }
                     buildJsonObject { put("typed", ok); put("length", text.length) }
                 }
 
                 "key" -> {
                     val acc = requireAccessibility()
-                    val key = params["key"]?.jsonPrimitive?.contentOrNull ?: error("Missing key")
+                    val key = params["key"]?.jsonPrimitive?.contentOrNull ?: throw IllegalArgumentException("Missing key")
                     val ok = acc.performNamedGlobalAction(key)
                     buildJsonObject { put("performed", ok); put("key", key.uppercase()) }
                 }
@@ -526,37 +621,54 @@ class PilotForegroundService : Service() {
                     val launchIntent = when {
                         !comp.isNullOrBlank() -> {
                             val cn = ComponentName.unflattenFromString(comp)
-                                ?: error("Invalid component format: $comp")
+                                ?: throw IllegalArgumentException("Invalid component format: $comp")
                             Intent().setComponent(cn)
                         }
                         !pkg.isNullOrBlank() -> packageManager.getLaunchIntentForPackage(pkg)
-                            ?: error("App not installed or not launchable: $pkg")
-                        else -> error("launch requires packageName or component")
+                            ?: throw IllegalArgumentException("App not installed or not launchable: $pkg")
+                        else -> throw IllegalArgumentException("launch requires packageName or component")
                     }
                     launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    startActivity(launchIntent)
+                    try {
+                        (PilotAccessibilityService.instance ?: this).startActivity(launchIntent)
+                    } catch (e: ActivityNotFoundException) {
+                        throw IllegalArgumentException("Target activity not found: ${comp ?: pkg}", e)
+                    }
                     buildJsonObject { put("launched", comp ?: pkg ?: "") }
                 }
 
                 "open_url" -> {
-                    val url = params["url"]?.jsonPrimitive?.contentOrNull ?: error("Missing url")
-                    val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                    val url = params["url"]?.jsonPrimitive?.contentOrNull?.trim()
+                        ?: throw IllegalArgumentException("Missing url")
+                    val uri = Uri.parse(url)
+                    require(!uri.scheme.isNullOrBlank()) { "URL must include a scheme (e.g. https://...)" }
+                    val viewIntent = Intent(Intent.ACTION_VIEW, uri).apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
-                    startActivity(viewIntent)
+                    try {
+                        (PilotAccessibilityService.instance ?: this).startActivity(viewIntent)
+                    } catch (e: ActivityNotFoundException) {
+                        throw IllegalArgumentException("No app available to open URL: $url", e)
+                    }
                     buildJsonObject { put("opened", url) }
                 }
 
                 "clipboard" -> {
-                    val action = params["action"]?.jsonPrimitive?.contentOrNull ?: error("Missing action")
-                    val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    if (action == "set") {
-                        val text = params["text"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                        cb.setPrimaryClip(ClipData.newPlainText("droidpilot", text))
-                        buildJsonObject { put("updated", true) }
-                    } else {
-                        val text = cb.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
-                        buildJsonObject { put("text", text) }
+                    val action = params["action"]?.jsonPrimitive?.contentOrNull
+                        ?: throw IllegalArgumentException("Missing action")
+                    withContext(Dispatchers.Main) {
+                        val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        if (action == "set") {
+                            val text = params["text"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                            cb.setPrimaryClip(ClipData.newPlainText("droidpilot", text))
+                            buildJsonObject { put("updated", true) }
+                        } else if (action == "get") {
+                            val text = cb.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)
+                                ?.coerceToText(this@PilotForegroundService)?.toString().orEmpty()
+                            buildJsonObject { put("text", text) }
+                        } else {
+                            throw IllegalArgumentException("clipboard action must be 'get' or 'set'")
+                        }
                     }
                 }
 
@@ -594,7 +706,7 @@ class PilotForegroundService : Service() {
                 }
 
                 "files.read" -> {
-                    val path = params["path"]?.jsonPrimitive?.contentOrNull ?: error("Missing path")
+                    val path = params["path"]?.jsonPrimitive?.contentOrNull ?: throw IllegalArgumentException("Missing path")
                     val bytes = storageBridge.read(this, path)
                     val sha256 = HmacAuth.sha256Hex(bytes)
                     val totalChunks = wsClient.sendBinaryPayload(
@@ -614,11 +726,19 @@ class PilotForegroundService : Service() {
                 }
 
                 "files.write" -> {
-                    val path = params["path"]?.jsonPrimitive?.contentOrNull ?: error("Missing path")
-                    val bytes = uploadedBytes ?: error("Missing binary upload payload for files.write")
+                    val path = params["path"]?.jsonPrimitive?.contentOrNull ?: throw IllegalArgumentException("Missing path")
+                    val bytes = uploadedBytes ?: throw IllegalArgumentException("Missing binary upload payload for files.write")
+                    val expectedSha = params["sha256"]?.jsonPrimitive?.contentOrNull
+                    if (!expectedSha.isNullOrBlank()) {
+                        val actualSha = HmacAuth.sha256Hex(bytes)
+                        require(actualSha == expectedSha.lowercase()) {
+                            "files.write SHA-256 checksum mismatch."
+                        }
+                    }
                     val approved = SafetyGate.requestConfirmationIfNeeded(
                         actionTitle = "Write File",
                         description = "Allow agent to write ${bytes.size} bytes to \"$path\"?",
+                        onPromptDismissed = { cancelConfirmationNotification() },
                     ) { pending ->
                         postConfirmationNotification(pending.id, pending.actionTitle, pending.description)
                     }
@@ -630,7 +750,7 @@ class PilotForegroundService : Service() {
                 }
 
                 "files.mkdir" -> {
-                    val path = params["path"]?.jsonPrimitive?.contentOrNull ?: error("Missing path")
+                    val path = params["path"]?.jsonPrimitive?.contentOrNull ?: throw IllegalArgumentException("Missing path")
                     val created = storageBridge.mkdir(this, path)
                     buildJsonObject { put("path", path); put("created", created) }
                 }
@@ -647,7 +767,10 @@ class PilotForegroundService : Service() {
                 is AudioBlockedException -> ErrorCodes.ERR_AUDIO_BLOCKED_BY_APP
                 is StoragePermissionException -> ErrorCodes.ERR_STORAGE_PERMISSION
                 is UserDeniedException -> ErrorCodes.ERR_USER_DENIED
-                is IllegalArgumentException -> ErrorCodes.ERR_INVALID_PAYLOAD
+                is IllegalArgumentException,
+                is FileNotFoundException,
+                is SecurityException,
+                -> ErrorCodes.ERR_INVALID_PAYLOAD
                 else -> ErrorCodes.ERR_INTERNAL
             }
             SafetyGate.recordLog("$command ($code)", false)

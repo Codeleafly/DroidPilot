@@ -7,8 +7,8 @@ import { promisify } from 'node:util';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { VERSION } from '../src/config.js';
-import { buildSmartConnectUrl } from '../src/commands/helpers.js';
-import { ERROR_CODES } from '../src/protocol/schema.js';
+import { buildSmartConnectUrl, sanitizeBaseName } from '../src/commands/helpers.js';
+import { ERROR_CODES, ProtocolError } from '../src/protocol/schema.js';
 
 const execFileAsync = promisify(execFile);
 const CLI_BIN = fileURLToPath(new URL('../bin/droidpilot.js', import.meta.url));
@@ -53,6 +53,17 @@ test('buildSmartConnectUrl formats localhost, 0.0.0.0, and wss:// public-url cor
     buildSmartConnectUrl({ host: '127.0.0.1', port: 8765, publicUrl: 'wss://pilot.example.com', pairingCode: 'K9M4-P2X7' }),
     'wss://pilot.example.com/?code=K9M4-P2X7',
   );
+  assert.equal(
+    buildSmartConnectUrl({ host: '::1', port: 8765, pairingCode: 'K9M4-P2X7' }),
+    'ws://[::1]:8765/?code=K9M4-P2X7',
+  );
+});
+
+test('sanitizeBaseName rejects empty and dot-traversal names', () => {
+  assert.equal(sanitizeBaseName('shot_1.png'), 'shot_1');
+  assert.throws(() => sanitizeBaseName('..'), (err) => err instanceof ProtocolError && err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
+  assert.throws(() => sanitizeBaseName('.png'), (err) => err instanceof ProtocolError && err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
+  assert.throws(() => sanitizeBaseName(''), (err) => err instanceof ProtocolError && err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
 });
 
 test('validates CLI arguments and emits structured --json errors', async () => {
@@ -79,6 +90,17 @@ test('validates CLI arguments and emits structured --json errors', async () => {
     const noDaemon = await runCli(['status', '--json'], { DROIDPILOT_HOME: emptyHome });
     assert.equal(noDaemon.code, 1);
     assert.equal(JSON.parse(noDaemon.stdout).error.code, ERROR_CODES.ERR_DAEMON_NOT_RUNNING);
+
+    const missingLocal = await runCli(
+      ['files', 'write', '--in', path.join(emptyHome, 'nonexistent.bin'), '--path', 'out.bin', '--json'],
+      { DROIDPILOT_HOME: emptyHome },
+    );
+    assert.equal(missingLocal.code, 2);
+    assert.equal(JSON.parse(missingLocal.stdout).error.code, ERROR_CODES.ERR_INVALID_PAYLOAD);
+    // Value "--json" passed to --text without --json flag must not trigger JSON error mode
+    const textValueOnly = await runCli(['type', '--text=--json'], { DROIDPILOT_HOME: emptyHome });
+    assert.equal(textValueOnly.code, 1);
+    assert.match(textValueOnly.stderr, /ERR_DAEMON_NOT_RUNNING/);
   } finally {
     await fs.rm(emptyHome, { recursive: true, force: true });
   }

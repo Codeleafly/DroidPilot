@@ -125,6 +125,7 @@ async function connectMockAndroidClient(connectUrl, { deviceId = 'mock-pixel-9',
   const authResult = await authPromise;
   return {
     sessionToken: authResult.sessionToken,
+    destroy: () => socket.sock.destroy(),
     close: () => {
       if (!socket.sock.destroyed) {
         socket.sock.write(encodeCloseFrame(1000, 'bye', { masked: true }));
@@ -333,6 +334,35 @@ test('E2E daemon + HMAC auth + reconnect + CLI screenshot into ./screenshots_dro
   assert.equal(readJson.ok, true);
   assert.equal(await fs.readFile(readJson.local_path, 'utf8'), 'hello from agent');
 
+  // Verify 0-byte files write and files read roundtrip
+  const emptyLocal = path.join(workDir, 'empty.txt');
+  await fs.writeFile(emptyLocal, Buffer.alloc(0));
+  const emptyWrite = await runCli(['files', 'write', '--in', emptyLocal, '--path', 'Docs/empty.txt', '--json']);
+  assert.equal(JSON.parse(emptyWrite.stdout).bytesWritten, 0);
+  const emptyRead = await runCli(['files', 'read', '--path', 'Docs/empty.txt', '--json']);
+  const emptyReadJson = JSON.parse(emptyRead.stdout);
+  assert.equal(emptyReadJson.bytes, 0);
+  assert.equal((await fs.readFile(emptyReadJson.local_path)).length, 0);
+
+  // Verify unsafe remote path without --out is rejected
+  await assert.rejects(
+    () => runCli(['files', 'read', '--path', '..', '--json']),
+    (err) => err.code === 2 && JSON.parse(err.stdout).error.code === ERROR_CODES.ERR_INVALID_PAYLOAD,
+  );
+
+  // Verify duplicate daemon startup in same stateDir is rejected while alive
+  await assert.rejects(
+    () => startDaemonInstance({ host: '127.0.0.1', port: 0, stateDir, heartbeatIntervalMs: 0 }),
+    /already running/i,
+  );
+
+  // Verify HTTP /health with keep-alive does not stall daemon shutdown
+  const healthUrl = `http://127.0.0.1:${daemon.wsAddress.port}/health`;
+  const healthRes = await fetch(healthUrl);
+  assert.equal(healthRes.status, 200);
+  const healthJson = await healthRes.json();
+  assert.equal(healthJson.connected, true);
+
   const statusRun = await runCli(['status', '--json']);
   const statusJson = JSON.parse(statusRun.stdout);
   assert.equal(statusJson.ok, true);
@@ -347,6 +377,23 @@ test('E2E daemon + HMAC auth + reconnect + CLI screenshot into ./screenshots_dro
   await daemon.waitUntilStopped();
 });
 
+test('returns ERR_DAEMON_NOT_RUNNING and cleans stale daemon.json when PID is dead', async () => {
+  const staleState = await fs.mkdtemp(path.join(os.tmpdir(), 'droidpilot-stale-'));
+  try {
+    const stateFile = path.join(staleState, 'daemon.json');
+    await fs.writeFile(
+      stateFile,
+      JSON.stringify({ pid: 999999, ipcTcpPort: 59999, ipcToken: 'dead' }),
+    );
+    const res = await sendIpcCommand({ action: 'daemon.status', stateDir: staleState });
+    assert.equal(res.ok, false);
+    assert.equal(res.error.code, ERROR_CODES.ERR_DAEMON_NOT_RUNNING);
+    await assert.rejects(() => fs.access(stateFile));
+  } finally {
+    await fs.rm(staleState, { recursive: true, force: true });
+  }
+});
+
 test('returns ERR_DAEMON_NOT_RUNNING when daemon is absent', async () => {
   const emptyState = await fs.mkdtemp(path.join(os.tmpdir(), 'droidpilot-nod-'));
   try {
@@ -356,4 +403,37 @@ test('returns ERR_DAEMON_NOT_RUNNING when daemon is absent', async () => {
   } finally {
     await fs.rm(emptyState, { recursive: true, force: true });
   }
+});
+
+test('fails pending commands immediately on abrupt disconnect and ignores out-of-range binary chunks', async (t) => {
+  const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'droidpilot-abrupt-'));
+  const stateDir = path.join(workDir, '.state');
+  t.after(async () => {
+    await fs.rm(workDir, { recursive: true, force: true });
+  });
+
+  const daemon = await startDaemonInstance({
+    host: '127.0.0.1',
+    port: 0,
+    stateDir,
+    heartbeatIntervalMs: 0,
+  });
+  t.after(async () => {
+    await daemon.stop('test_cleanup');
+  });
+
+  let clientRef;
+  clientRef = await connectMockAndroidClient(daemon.smartUrl, {
+    handler: async ({ msg, sendBinary }) => {
+      if (msg.command === 'screenshot') {
+        // Send invalid out-of-range chunkIndex (99 of 1) then abruptly destroy socket
+        sendBinary({ id: msg.id, kind: 'screenshot', mime: 'image/png', chunkIndex: 99, totalChunks: 1 }, Buffer.from('bad'));
+        setTimeout(() => clientRef.destroy(), 20);
+      }
+    },
+  });
+
+  const res = await daemon.wsServer.sendCommand('screenshot', { includeUi: false, method: 'auto' }, { timeoutMs: 5000 });
+  assert.equal(res.ok, false);
+  assert.equal(res.error.code, ERROR_CODES.ERR_DEVICE_OFFLINE);
 });

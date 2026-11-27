@@ -4,6 +4,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -72,33 +74,42 @@ object SafetyGate {
         _recentLogs.value = (listOf(entry) + _recentLogs.value).take(25)
     }
 
+    private val confirmationMutex = Mutex()
+
     /**
      * Suspends awaiting user confirmation if [confirmSensitiveActions] is enabled.
-     * Invokes [onPromptPosted] so the service can post an interactive notification too.
+     * Invokes [onPromptPosted] so the service can post an interactive notification too,
+     * and [onPromptDismissed] once completed/timed out.
      */
     suspend fun requestConfirmationIfNeeded(
         actionTitle: String,
         description: String,
         timeoutMs: Long = 25_000L,
+        onPromptDismissed: (String) -> Unit = {},
         onPromptPosted: (PendingActionConfirmation) -> Unit = {},
     ): Boolean {
         if (!_confirmSensitiveActions.value) return true
 
-        val deferred = CompletableDeferred<Boolean>()
-        val pending = PendingActionConfirmation(
-            id = UUID.randomUUID().toString(),
-            actionTitle = actionTitle,
-            description = description,
-            deferred = deferred,
-        )
-        _pendingConfirmation.value = pending
-        onPromptPosted(pending)
+        return confirmationMutex.withLock {
+            if (!_confirmSensitiveActions.value) return@withLock true
 
-        return try {
-            withTimeoutOrNull(timeoutMs) { deferred.await() } ?: false
-        } finally {
-            if (_pendingConfirmation.value?.id == pending.id) {
-                _pendingConfirmation.value = null
+            val deferred = CompletableDeferred<Boolean>()
+            val pending = PendingActionConfirmation(
+                id = UUID.randomUUID().toString(),
+                actionTitle = actionTitle,
+                description = description,
+                deferred = deferred,
+            )
+            _pendingConfirmation.value = pending
+            onPromptPosted(pending)
+
+            try {
+                withTimeoutOrNull(timeoutMs) { deferred.await() } ?: false
+            } finally {
+                if (_pendingConfirmation.value?.id == pending.id) {
+                    _pendingConfirmation.value = null
+                }
+                onPromptDismissed(pending.id)
             }
         }
     }
@@ -109,5 +120,11 @@ object SafetyGate {
             current.deferred.complete(approved)
             _pendingConfirmation.value = null
         }
+    }
+
+    fun cancelPendingConfirmation() {
+        val current = _pendingConfirmation.value ?: return
+        current.deferred.complete(false)
+        _pendingConfirmation.value = null
     }
 }

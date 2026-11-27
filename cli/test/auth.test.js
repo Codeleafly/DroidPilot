@@ -69,3 +69,24 @@ test('rejects expired challenges, invalid HMACs, and enforces backoff after repe
   assert.equal(blocked.ok, false);
   assert.match(blocked.message, /Too many failed auth attempts/);
 });
+
+test('prevents replay of a previously succeeded challenge nonce and rejects malformed challenges', () => {
+  const auth = new AuthManager({ pairingCode: 'WXYZ-2345', maxChallengeAgeSec: 15 });
+  const nowSec = 1_800_000_000;
+  const nowMs = nowSec * 1000;
+
+  const ch = auth.createChallenge(nowSec);
+  const hmac = computeAuthHmac('WXYZ-2345', ch.nonce, 'dev-1', ch.serverTs);
+  const first = auth.verifyResponse(ch, { deviceId: 'dev-1', hmac }, nowMs);
+  assert.equal(first.ok, true);
+
+  // Replaying the exact same challenge nonce with valid session HMAC must fail
+  const sessionSecret = deriveSessionSecret(first.sessionToken);
+  const replayHmac = computeAuthHmac(sessionSecret, ch.nonce, 'dev-1', ch.serverTs);
+  const replay = auth.verifyResponse(ch, { deviceId: 'dev-1', hmac: replayHmac }, nowMs + 1000);
+  assert.equal(replay.ok, false);
+  assert.match(replay.message, /nonce already used/i);
+
+  const malformed = auth.verifyResponse({ nonce: '', serverTs: nowSec }, { deviceId: 'dev-1', hmac: '0'.repeat(64) }, nowMs + 1000);
+  assert.equal(malformed.ok, false);
+});
