@@ -1,0 +1,158 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { DEFAULT_FILES_DIR, resolveOutDir } from '../config.js';
+import { ERROR_CODES, ProtocolError } from '../protocol/schema.js';
+import {
+  dispatchDeviceCommand,
+  parseCommandArgs,
+  parseTimeoutMs,
+  printResult,
+} from './helpers.js';
+
+export const FILES_HELP = `Usage: droidpilot files <ls|read|write|mkdir> [options]
+
+Manage files on the connected Android device (all-files in github flavor, SAF folder in play flavor).
+
+Subcommands:
+  ls     --path "<dir>"
+  read   --path "<remote_file>" [--out <local_file>] [--out-dir ./files_droidC]
+  write  --in <local_file> --path "<remote_file>"
+  mkdir  --path "<dir>"
+`;
+
+export async function runFilesCommand(args) {
+  if (args.length === 0 || args[0] === '--help' || args[0] === '-h') {
+    process.stdout.write(FILES_HELP);
+    return;
+  }
+
+  const [sub, ...rest] = args;
+  switch (sub) {
+    case 'ls': {
+      const { values } = parseCommandArgs(rest, { path: { type: 'string', default: '' } });
+      if (values.help) {
+        process.stdout.write('Usage: droidpilot files ls [--path "<dir>"] [--json]\n');
+        return;
+      }
+      const res = await dispatchDeviceCommand({
+        action: 'files.ls',
+        params: { path: values.path },
+        timeoutMs: parseTimeoutMs(values.timeout),
+      });
+      const entries = Array.isArray(res.data?.entries) ? res.data.entries : [];
+      printResult({
+        json: values.json,
+        data: { path: res.data?.path ?? values.path, entries },
+        lines: entries.map((e) => `${e.isDir ? 'd' : '-'}  ${String(e.size ?? 0).padStart(10)}  ${e.name}`),
+      });
+      break;
+    }
+
+    case 'read': {
+      const { values } = parseCommandArgs(rest, {
+        path: { type: 'string' },
+        out: { type: 'string' },
+        'out-dir': { type: 'string', default: DEFAULT_FILES_DIR },
+      });
+      if (values.help) {
+        process.stdout.write('Usage: droidpilot files read --path "<remote_file>" [--out <local_path>] [--out-dir ./files_droidC] [--json]\n');
+        return;
+      }
+      if (!values.path) {
+        throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'files read requires --path.');
+      }
+
+      const res = await dispatchDeviceCommand({
+        action: 'files.read',
+        params: { path: values.path },
+        timeoutMs: parseTimeoutMs(values.timeout, 30_000),
+      });
+
+      const payload = res.binary ?? Buffer.alloc(0);
+      let destPath;
+      if (values.out) {
+        destPath = path.resolve(process.cwd(), values.out);
+      } else {
+        const outDir = resolveOutDir(values['out-dir'], DEFAULT_FILES_DIR);
+        const remoteBase = path.posix.basename(values.path) || 'downloaded_file';
+        destPath = path.join(outDir, remoteBase);
+      }
+
+      await fs.mkdir(path.dirname(destPath), { recursive: true });
+      await fs.writeFile(destPath, payload);
+
+      printResult({
+        json: values.json,
+        data: { remote_path: values.path, local_path: destPath, bytes: payload.length },
+        lines: [`Downloaded ${values.path} -> ${destPath} (${payload.length} bytes)`],
+      });
+      break;
+    }
+
+    case 'write': {
+      const { values } = parseCommandArgs(rest, {
+        in: { type: 'string' },
+        path: { type: 'string' },
+      });
+      if (values.help) {
+        process.stdout.write('Usage: droidpilot files write --in <local_file> --path "<remote_file>" [--json]\n');
+        return;
+      }
+      if (!values.in || !values.path) {
+        throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'files write requires both --in and --path.');
+      }
+
+      const localPath = path.resolve(process.cwd(), values.in);
+      const bytes = await fs.readFile(localPath);
+      const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+
+      const res = await dispatchDeviceCommand({
+        action: 'files.write',
+        params: {
+          path: values.path,
+          byteLength: bytes.length,
+          sha256,
+        },
+        binaryBuffer: bytes,
+        binaryKind: 'file_upload',
+        binaryMime: 'application/octet-stream',
+        timeoutMs: parseTimeoutMs(values.timeout, 30_000),
+      });
+
+      printResult({
+        json: values.json,
+        data: res.data || { path: values.path, bytesWritten: bytes.length },
+        lines: [`Uploaded ${localPath} -> ${values.path} (${bytes.length} bytes)`],
+      });
+      break;
+    }
+
+    case 'mkdir': {
+      const { values } = parseCommandArgs(rest, { path: { type: 'string' } });
+      if (values.help) {
+        process.stdout.write('Usage: droidpilot files mkdir --path "<dir>" [--json]\n');
+        return;
+      }
+      if (!values.path) {
+        throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'files mkdir requires --path.');
+      }
+
+      const res = await dispatchDeviceCommand({
+        action: 'files.mkdir',
+        params: { path: values.path },
+        timeoutMs: parseTimeoutMs(values.timeout),
+      });
+
+      printResult({
+        json: values.json,
+        data: res.data || { path: values.path, created: true },
+        lines: [`Created directory: ${values.path}`],
+      });
+      break;
+    }
+
+    default:
+      throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `Unknown files subcommand "${sub}". Use ls, read, write, or mkdir.`);
+  }
+}

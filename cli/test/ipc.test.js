@@ -1,0 +1,359 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { computeAuthHmac, deriveSessionSecret } from '../src/auth/hmac.js';
+import { startDaemonInstance } from '../src/commands/serve.js';
+import { sendIpcCommand } from '../src/ipc/client.js';
+import { ERROR_CODES, decodeBinaryFrame, encodeBinaryFrame } from '../src/protocol/schema.js';
+import {
+  FrameParser,
+  encodeBinaryFrame as wsEncodeBinaryFrame,
+  encodeCloseFrame,
+  encodePongFrame,
+  encodeTextFrame,
+} from '../src/ws/frames.js';
+
+const execFileAsync = promisify(execFile);
+const CLI_BIN = fileURLToPath(new URL('../bin/droidpilot.js', import.meta.url));
+
+/**
+ * Minimal pure-Node RFC 6455 test client acting as the Android companion app.
+ */
+async function connectMockAndroidClient(connectUrl, { deviceId = 'mock-pixel-9', deviceName = 'Pixel 9 Pro', sdkInt = 35, sessionTokenOverride = null, handler } = {}) {
+  const parsed = new URL(connectUrl);
+  const code = parsed.searchParams.get('code');
+  const secret = sessionTokenOverride ? deriveSessionSecret(sessionTokenOverride) : code;
+
+  const wsKey = crypto.randomBytes(16).toString('base64');
+  const req = http.request({
+    host: parsed.hostname,
+    port: Number(parsed.port),
+    path: '/ws',
+    headers: {
+      Connection: 'Upgrade',
+      Upgrade: 'websocket',
+      'Sec-WebSocket-Version': '13',
+      'Sec-WebSocket-Key': wsKey,
+    },
+  });
+
+  const socket = await new Promise((resolve, reject) => {
+    req.on('upgrade', (res, sock, head) => {
+      sock.setNoDelay?.(true);
+      resolve({ sock, head });
+    });
+    req.on('error', reject);
+    req.end();
+  });
+
+  const parser = new FrameParser({ requireMasked: false });
+  const pendingUploads = new Map();
+  let authResolve;
+  let authReject;
+  const authPromise = new Promise((resolve, reject) => {
+    authResolve = resolve;
+    authReject = reject;
+  });
+
+  const sendText = (obj) => socket.sock.write(encodeTextFrame(JSON.stringify(obj), { masked: true }));
+  const sendBinary = (meta, payload) => {
+    const proto = encodeBinaryFrame(meta, payload);
+    socket.sock.write(wsEncodeBinaryFrame(proto, { masked: true }));
+  };
+
+  const processChunk = async (chunk) => {
+    const frames = parser.push(chunk);
+    for (const f of frames) {
+      if (f.type === 'ping') {
+        socket.sock.write(encodePongFrame(f.data, { masked: true }));
+        continue;
+      }
+      if (f.type === 'close') {
+        authReject(new Error(`Closed by server: ${f.code} ${f.reason}`));
+        continue;
+      }
+      if (f.type === 'binary') {
+        const { metadata, payload } = decodeBinaryFrame(f.data);
+        const existing = pendingUploads.get(metadata.id) || [];
+        existing[metadata.chunkIndex ?? 0] = payload;
+        pendingUploads.set(metadata.id, existing);
+        continue;
+      }
+      if (f.type !== 'text') continue;
+
+      const msg = JSON.parse(f.data);
+      if (msg.type === 'auth_challenge') {
+        const hmac = computeAuthHmac(secret, msg.nonce, deviceId, msg.serverTs);
+        sendText({
+          type: 'auth_response',
+          deviceId,
+          deviceName,
+          sdkInt,
+          appVersion: '0.1.0',
+          hmac,
+        });
+      } else if (msg.type === 'auth_ok') {
+        authResolve({ sessionToken: msg.sessionToken });
+      } else if (msg.type === 'auth_error') {
+        authReject(new Error(`${msg.code}: ${msg.message}`));
+      } else if (msg.type === 'cmd_request') {
+        const uploadChunks = pendingUploads.get(msg.id);
+        const uploadedBuffer = uploadChunks ? Buffer.concat(uploadChunks) : null;
+        pendingUploads.delete(msg.id);
+        await handler({ msg, uploadedBuffer, sendText, sendBinary });
+      }
+    }
+  };
+
+  socket.sock.on('data', (chunk) => {
+    processChunk(chunk).catch((err) => {
+      authReject(err);
+      throw err;
+    });
+  });
+  if (socket.head?.length) {
+    await processChunk(socket.head);
+  }
+
+  const authResult = await authPromise;
+  return {
+    sessionToken: authResult.sessionToken,
+    close: () => {
+      if (!socket.sock.destroyed) {
+        socket.sock.write(encodeCloseFrame(1000, 'bye', { masked: true }));
+        socket.sock.end();
+      }
+    },
+  };
+}
+
+test('E2E daemon + HMAC auth + reconnect + CLI screenshot into ./screenshots_droidC/ + files + audio + stop', async (t) => {
+  const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'droidpilot-e2e-'));
+  const stateDir = path.join(workDir, '.state');
+  const recordedCommands = [];
+  const uploadedFiles = new Map();
+
+  t.after(async () => {
+    await fs.rm(workDir, { recursive: true, force: true });
+  });
+
+  const daemon = await startDaemonInstance({
+    host: '127.0.0.1',
+    port: 0,
+    stateDir,
+    heartbeatIntervalMs: 0,
+  });
+
+  t.after(async () => {
+    await daemon.stop('test_cleanup');
+  });
+
+  // 1. Before device connects, commands return ERR_DEVICE_OFFLINE
+  const offlineRes = await sendIpcCommand({ action: 'device_info', stateDir });
+  assert.equal(offlineRes.ok, false);
+  assert.equal(offlineRes.error.code, ERROR_CODES.ERR_DEVICE_OFFLINE);
+
+  // Minimal valid 1x1 PNG bytes
+  const fakePng = Buffer.from(
+    '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360606060000000050001a5f645400000000049454e44ae426082',
+    'hex',
+  );
+  const fakeWavHeader = Buffer.from('524946462400000057415645666d7420100000000100010044ac000088580100020010006461746100000000', 'hex');
+
+  const deviceHandler = async ({ msg, uploadedBuffer, sendText, sendBinary }) => {
+    recordedCommands.push({ command: msg.command, params: msg.params });
+
+    if (msg.command === 'screenshot') {
+      const sha256 = crypto.createHash('sha256').update(fakePng).digest('hex');
+      sendBinary(
+        { id: msg.id, kind: 'screenshot', mime: 'image/png', chunkIndex: 0, totalChunks: 1, sha256 },
+        fakePng,
+      );
+      sendText({
+        type: 'cmd_response',
+        id: msg.id,
+        ok: true,
+        data: {
+          timestamp: '2026-11-27T18:05:01.420Z',
+          screen: { width: 1080, height: 2400, densityDpi: 420, rotation: 0 },
+          activePackage: 'com.android.settings',
+          captureMethod: 'accessibility',
+          hasBinary: true,
+          totalChunks: 1,
+          sha256,
+          elements: [
+            {
+              index: 0,
+              text: 'Network & internet',
+              contentDesc: '',
+              resourceId: 'android:id/title',
+              className: 'android.widget.TextView',
+              bounds: { left: 180, top: 420, right: 920, bottom: 510 },
+              center: { x: 550, y: 465 },
+              clickable: true,
+              longClickable: false,
+              editable: false,
+              scrollable: false,
+              checkable: false,
+              checked: false,
+              focused: false,
+              enabled: true,
+            },
+          ],
+        },
+      });
+      return;
+    }
+
+    if (msg.command === 'audio') {
+      const sha256 = crypto.createHash('sha256').update(fakeWavHeader).digest('hex');
+      sendBinary(
+        { id: msg.id, kind: 'audio', mime: 'audio/wav', chunkIndex: 0, totalChunks: 1, sha256 },
+        fakeWavHeader,
+      );
+      sendText({
+        type: 'cmd_response',
+        id: msg.id,
+        ok: true,
+        data: {
+          durationSec: msg.params.durationSec,
+          source: msg.params.source,
+          sampleRate: 44100,
+          drmOrOptOutWarning: false,
+          hasBinary: true,
+          totalChunks: 1,
+          sha256,
+        },
+      });
+      return;
+    }
+
+    if (msg.command === 'files.write') {
+      uploadedFiles.set(msg.params.path, uploadedBuffer);
+      sendText({
+        type: 'cmd_response',
+        id: msg.id,
+        ok: true,
+        data: { path: msg.params.path, bytesWritten: uploadedBuffer.length },
+      });
+      return;
+    }
+
+    if (msg.command === 'files.read') {
+      const buf = uploadedFiles.get(msg.params.path) || Buffer.from('missing');
+      const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+      sendBinary(
+        { id: msg.id, kind: 'file_download', mime: 'application/octet-stream', chunkIndex: 0, totalChunks: 1, sha256 },
+        buf,
+      );
+      sendText({
+        type: 'cmd_response',
+        id: msg.id,
+        ok: true,
+        data: { path: msg.params.path, byteLength: buf.length, hasBinary: true, totalChunks: 1, sha256 },
+      });
+      return;
+    }
+
+    sendText({
+      type: 'cmd_response',
+      id: msg.id,
+      ok: true,
+      data: { executed: msg.command, params: msg.params },
+    });
+  };
+
+  // 2. Pair mock Android client using smart connect URL
+  const client1 = await connectMockAndroidClient(daemon.smartUrl, { handler: deviceHandler });
+  assert.match(client1.sessionToken, /^[0-9a-f]{64}$/);
+
+  // 3. Verify another device cannot reuse the consumed pairing code
+  await assert.rejects(
+    () => connectMockAndroidClient(daemon.smartUrl, { deviceId: 'rogue-device', handler: deviceHandler }),
+    /ERR_AUTH_FAILED|Closed by server/,
+  );
+
+  // 4. Verify single-active-device lock rejects second device even if disconnected vs connected:
+  // Reconnect the SAME device using sessionToken (simulating network drop & reconnect)
+  client1.close();
+  await new Promise((r) => setTimeout(r, 40));
+  const client2 = await connectMockAndroidClient(daemon.smartUrl, {
+    sessionTokenOverride: client1.sessionToken,
+    handler: deviceHandler,
+  });
+  t.after(() => client2.close());
+
+  const runCli = (args) =>
+    execFileAsync(process.execPath, [CLI_BIN, ...args], {
+      cwd: workDir,
+      env: { ...process.env, DROIDPILOT_HOME: stateDir },
+    });
+
+  // 5. Run real CLI `screenshot --json` and verify default ./screenshots_droidC/ output
+  const shotRun = await runCli(['screenshot', '--json']);
+  const shotJson = JSON.parse(shotRun.stdout);
+  assert.equal(shotJson.ok, true);
+  assert.equal(shotJson.element_count, 1);
+  assert.ok(shotJson.screenshot_path.startsWith(path.join(workDir, 'screenshots_droidC')));
+  assert.ok(shotJson.ui_json_path.startsWith(path.join(workDir, 'screenshots_droidC')));
+
+  const savedPng = await fs.readFile(shotJson.screenshot_path);
+  assert.equal(Buffer.compare(savedPng, fakePng), 0);
+  const savedUi = JSON.parse(await fs.readFile(shotJson.ui_json_path, 'utf8'));
+  assert.equal(savedUi.activePackage, 'com.android.settings');
+  assert.deepEqual(savedUi.elements[0].center, { x: 550, y: 465 });
+
+  // 6. Run tap, pinch, audio, files write/read, status
+  const tapRun = await runCli(['tap', '--x', '550', '--y', '465', '--json']);
+  assert.equal(JSON.parse(tapRun.stdout).ok, true);
+
+  const pinchRun = await runCli(['pinch', '--x', '540', '--y', '1200', '--scale', '1.8', '--json']);
+  assert.equal(JSON.parse(pinchRun.stdout).ok, true);
+
+  const audioRun = await runCli(['audio', '--duration', '2', '--json']);
+  const audioJson = JSON.parse(audioRun.stdout);
+  assert.equal(audioJson.ok, true);
+  assert.ok(audioJson.audio_path.startsWith(path.join(workDir, 'audio_droidC')));
+  assert.equal(Buffer.compare(await fs.readFile(audioJson.audio_path), fakeWavHeader), 0);
+
+  const localUpload = path.join(workDir, 'sample.txt');
+  await fs.writeFile(localUpload, 'hello from agent', 'utf8');
+  const writeRun = await runCli(['files', 'write', '--in', localUpload, '--path', 'Docs/sample.txt', '--json']);
+  assert.equal(JSON.parse(writeRun.stdout).ok, true);
+
+  const readRun = await runCli(['files', 'read', '--path', 'Docs/sample.txt', '--json']);
+  const readJson = JSON.parse(readRun.stdout);
+  assert.equal(readJson.ok, true);
+  assert.equal(await fs.readFile(readJson.local_path, 'utf8'), 'hello from agent');
+
+  const statusRun = await runCli(['status', '--json']);
+  const statusJson = JSON.parse(statusRun.stdout);
+  assert.equal(statusJson.ok, true);
+  assert.equal(statusJson.connectedDevice.deviceId, 'mock-pixel-9');
+
+  // Verify commands received on device
+  assert.equal(recordedCommands.some((c) => c.command === 'pinch' && c.params.scale === 1.8), true);
+
+  // 7. Stop daemon via CLI
+  const stopRun = await runCli(['stop', '--json']);
+  assert.equal(JSON.parse(stopRun.stdout).stopping, true);
+  await daemon.waitUntilStopped();
+});
+
+test('returns ERR_DAEMON_NOT_RUNNING when daemon is absent', async () => {
+  const emptyState = await fs.mkdtemp(path.join(os.tmpdir(), 'droidpilot-nod-'));
+  try {
+    const res = await sendIpcCommand({ action: 'daemon.status', stateDir: emptyState });
+    assert.equal(res.ok, false);
+    assert.equal(res.error.code, ERROR_CODES.ERR_DAEMON_NOT_RUNNING);
+  } finally {
+    await fs.rm(emptyState, { recursive: true, force: true });
+  }
+});

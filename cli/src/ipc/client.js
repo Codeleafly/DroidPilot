@@ -1,0 +1,143 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import net from 'node:net';
+import { DEFAULT_TIMEOUT_MS, getDaemonStatePath, getStateDir } from '../config.js';
+import { ERROR_CODES } from '../protocol/schema.js';
+import { attachJsonLineReader, writeJsonLine } from './framing.js';
+
+export async function readDaemonState(stateDir = getStateDir()) {
+  const statePath = getDaemonStatePath(stateDir);
+  try {
+    const raw = await fs.readFile(statePath, 'utf8');
+    return JSON.parse(raw);
+  } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
+function connectSocket(state) {
+  return new Promise((resolve, reject) => {
+    const socket = state.ipcSocketPath
+      ? net.createConnection(state.ipcSocketPath)
+      : net.createConnection({ host: '127.0.0.1', port: state.ipcTcpPort });
+
+    const onErr = (err) => {
+      socket.off('connect', onConnect);
+      reject(err);
+    };
+    const onConnect = () => {
+      socket.off('error', onErr);
+      resolve(socket);
+    };
+    socket.once('error', onErr);
+    socket.once('connect', onConnect);
+  });
+}
+
+/**
+ * Sends a single IPC request to the running `droidpilot serve` daemon.
+ */
+export async function sendIpcCommand({
+  action,
+  params = {},
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  binaryBuffer = null,
+  binaryKind = undefined,
+  binaryMime = undefined,
+  stateDir = getStateDir(),
+}) {
+  const state = await readDaemonState(stateDir);
+  if (!state || (!state.ipcSocketPath && !state.ipcTcpPort)) {
+    return {
+      ok: false,
+      error: {
+        code: ERROR_CODES.ERR_DAEMON_NOT_RUNNING,
+        message: 'DroidPilot daemon is not running. Start it first with: droidpilot serve',
+      },
+    };
+  }
+
+  let socket;
+  try {
+    socket = await connectSocket(state);
+  } catch (err) {
+    return {
+      ok: false,
+      error: {
+        code: ERROR_CODES.ERR_DAEMON_NOT_RUNNING,
+        message: `Cannot connect to DroidPilot daemon (${err.code || err.message}). Start it with: droidpilot serve`,
+      },
+    };
+  }
+
+  const reqId = crypto.randomUUID();
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(result);
+    };
+
+    const timer = setTimeout(() => {
+      done({
+        ok: false,
+        error: {
+          code: ERROR_CODES.ERR_TIMEOUT,
+          message: `IPC request "${action}" timed out after ${timeoutMs}ms.`,
+        },
+      });
+    }, timeoutMs + 2500);
+    timer.unref?.();
+
+    attachJsonLineReader(
+      socket,
+      (msg) => {
+        if (msg.id && msg.id !== reqId) return;
+        const binary = msg.binaryBase64 ? Buffer.from(msg.binaryBase64, 'base64') : null;
+        done({
+          ok: Boolean(msg.ok),
+          data: msg.data ?? null,
+          error: msg.error ?? null,
+          binary,
+          binaryMeta: msg.binaryMeta ?? null,
+        });
+      },
+      (err) => {
+        done({
+          ok: false,
+          error: { code: ERROR_CODES.ERR_INVALID_PAYLOAD, message: `IPC framing error: ${err.message}` },
+        });
+      },
+    );
+
+    socket.once('error', (err) => {
+      done({
+        ok: false,
+        error: { code: ERROR_CODES.ERR_INTERNAL, message: `IPC socket error: ${err.message}` },
+      });
+    });
+
+    socket.once('close', () => {
+      done({
+        ok: false,
+        error: { code: ERROR_CODES.ERR_INTERNAL, message: 'IPC connection closed before response.' },
+      });
+    });
+
+    writeJsonLine(socket, {
+      id: reqId,
+      token: state.ipcToken,
+      action,
+      params,
+      timeoutMs,
+      binaryBase64: binaryBuffer ? binaryBuffer.toString('base64') : undefined,
+      binaryKind,
+      binaryMime,
+    });
+  });
+}

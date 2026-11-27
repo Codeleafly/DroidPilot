@@ -26,13 +26,13 @@ Read [PLAN.md](PLAN.md) before modifying architecture, wire protocol, or build f
   ```
 
 ### Android (`android/`) — Run in GitHub Actions CI ONLY
-- Debug lint, unit tests, and APK build:
+- Debug lint, unit tests, and APK build (run inside `android/` via CI `setup-gradle`):
   ```bash
-  ./gradlew :app:lintGithubDebug :app:testGithubDebugUnitTest :app:assembleGithubDebug
+  gradle :app:lintGithubDebug :app:testGithubDebugUnitTest :app:assembleGithubDebug --no-daemon
   ```
 - Release artifacts (CI release tags `v*`):
   ```bash
-  ./gradlew :app:assembleGithubRelease :app:bundlePlayRelease
+  gradle :app:assembleGithubRelease :app:bundlePlayRelease --no-daemon
   ```
 
 ## Must-Follow Rules (Hard Constraints)
