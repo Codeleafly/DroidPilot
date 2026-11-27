@@ -28,7 +28,7 @@ jobs:
         run: find cli -name "*.js" -print0 | xargs -0 -n1 node --check
 
       - name: Run CLI unit and protocol tests
-        run: node --test "cli/test/**/*.test.js"
+        run: find cli/test -name "*.test.js" -print0 | xargs -0 node --test
 
       - name: Smoke check CLI entrypoint
         run: node cli/bin/droidpilot.js --help && node cli/bin/droidpilot.js --version
@@ -57,9 +57,9 @@ jobs:
             exit 1
           fi
 
-      - name: Run Android Lint, Unit Tests, and Debug APK build
+      - name: Run Android Lint, Unit Tests (github & play), and Debug APK build
         working-directory: android
-        run: gradle :app:lintGithubDebug :app:testGithubDebugUnitTest :app:assembleGithubDebug --no-daemon
+        run: gradle :app:lintGithubDebug :app:testGithubDebugUnitTest :app:testPlayDebugUnitTest :app:assembleGithubDebug --no-daemon
 
       - name: Upload github debug APK
         uses: actions/upload-artifact@v4

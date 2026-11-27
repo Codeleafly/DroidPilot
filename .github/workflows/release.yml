@@ -21,7 +21,7 @@ jobs:
       - name: Verify CLI
         run: |
           find cli -name "*.js" -print0 | xargs -0 -n1 node --check
-          node --test "cli/test/**/*.test.js"
+          find cli/test -name "*.test.js" -print0 | xargs -0 node --test
 
       - uses: actions/setup-java@v4
         with:

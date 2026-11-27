@@ -219,7 +219,7 @@ When sideloading the APK on Android 13 or newer, the OS disables Accessibility s
 
 ```bash
 find cli -name "*.js" -print0 | xargs -0 -n1 node --check
-node --test "cli/test/**/*.test.js"
+node --test cli/test/*.test.js
 ```
 
 ### Android (GitHub Actions CI)

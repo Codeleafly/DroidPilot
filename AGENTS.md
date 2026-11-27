@@ -18,7 +18,7 @@ Read [PLAN.md](PLAN.md) before modifying architecture, wire protocol, or build f
   ```
 - Run full unit & protocol test suite (Node built-in test runner):
   ```bash
-  node --test cli/test/**/*.test.js
+  node --test cli/test/*.test.js
   ```
 - Smoke check CLI help:
   ```bash
