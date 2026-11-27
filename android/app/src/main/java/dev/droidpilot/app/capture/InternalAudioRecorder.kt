@@ -11,6 +11,8 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Build
 import androidx.core.content.ContextCompat
+import dev.droidpilot.app.security.PausedByUserException
+import dev.droidpilot.app.security.SafetyGate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -81,7 +83,9 @@ object InternalAudioRecorder {
         context: Context,
         durationSec: Int,
         source: String,
+        isPaused: () -> Boolean = { SafetyGate.isPaused.value },
     ): AudioCaptureResult = withContext(Dispatchers.IO) {
+        if (isPaused()) throw PausedByUserException()
         val clampedDuration = durationSec.coerceIn(1, 60)
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             throw AudioBlockedException("RECORD_AUDIO permission is required for audio recording.")
@@ -155,6 +159,7 @@ object InternalAudioRecorder {
                 pcmStream.size() < targetPcmBytes &&
                 System.nanoTime() < deadlineNs
             ) {
+                if (isPaused()) throw PausedByUserException()
                 val toRead = minOf(chunk.size, targetPcmBytes - pcmStream.size())
                 val read = record.read(chunk, 0, toRead)
                 if (read > 0) {

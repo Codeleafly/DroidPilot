@@ -23,6 +23,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.text.BreakIterator
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import kotlin.coroutines.resume
@@ -40,6 +42,21 @@ class PilotAccessibilityService : AccessibilityService() {
 
         private val _activePackage = MutableStateFlow<String?>(null)
         val activePackage: StateFlow<String?> = _activePackage.asStateFlow()
+
+        internal fun splitUnicodeGraphemes(text: String): List<String> {
+            if (text.isEmpty()) return emptyList()
+            val iterator = BreakIterator.getCharacterInstance(Locale.ROOT)
+            iterator.setText(text)
+            val out = ArrayList<String>(text.length)
+            var start = iterator.first()
+            var end = iterator.next()
+            while (end != BreakIterator.DONE) {
+                out.add(text.substring(start, end))
+                start = end
+                end = iterator.next()
+            }
+            return out
+        }
     }
 
     private val screenshotExecutor = Executors.newSingleThreadExecutor()
@@ -48,6 +65,14 @@ class PilotAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         _isConnected.value = true
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        if (instance === this) {
+            instance = null
+        }
+        _isConnected.value = false
+        return super.onUnbind(intent)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -173,7 +198,8 @@ class PilotAccessibilityService : AccessibilityService() {
     private fun performEscapeAction(): Boolean {
         val root = rootInActiveWindow
         var node = findFocusNode(root) ?: root?.findFocus(AccessibilityNodeInfo.FOCUS_ACCESSIBILITY)
-        while (node != null) {
+        var hops = 0
+        while (node != null && hops++ < 64) {
             if (node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_DISMISS }) {
                 if (node.performAction(AccessibilityNodeInfo.ACTION_DISMISS)) return true
             }
@@ -225,7 +251,8 @@ class PilotAccessibilityService : AccessibilityService() {
             }
         }
         for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
+            if (out.size >= 500) break
+            val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
             collectFocusableNodes(child, out, depth + 1)
         }
     }
@@ -251,17 +278,19 @@ class PilotAccessibilityService : AccessibilityService() {
             readExistingNodeText(initialTarget)
         }
 
+        var clearOk = true
         if (clear) {
-            withContext(Dispatchers.Main) {
+            clearOk = withContext(Dispatchers.Main) {
                 clearNodeText(initialTarget, existingText)
             }
+            if (SafetyGate.isPaused.value) throw PausedByUserException()
         }
 
         val basePrefix = if (clear) "" else existingText
         val applied = when (normalizedMode) {
             "paste" -> {
                 if (text.isEmpty()) {
-                    true
+                    clearOk
                 } else {
                     withContext(Dispatchers.Main) {
                         pasteIntoNode(initialTarget, text)
@@ -269,11 +298,15 @@ class PilotAccessibilityService : AccessibilityService() {
                 }
             }
             "step" -> {
-                typeStepwise(
-                    basePrefix = basePrefix,
-                    text = text,
-                    delayMs = delayMs.coerceIn(0L, 2_000L),
-                )
+                if (text.isEmpty()) {
+                    clearOk
+                } else {
+                    typeStepwise(
+                        basePrefix = basePrefix,
+                        text = text,
+                        delayMs = delayMs.coerceIn(0L, 2_000L),
+                    )
+                }
             }
             else -> {
                 val payloadText = basePrefix + text
@@ -282,7 +315,7 @@ class PilotAccessibilityService : AccessibilityService() {
                     if (setOk) {
                         true
                     } else if (text.isEmpty()) {
-                        clear
+                        clear && clearOk
                     } else {
                         pasteIntoNode(initialTarget, text)
                     }
@@ -308,7 +341,7 @@ class PilotAccessibilityService : AccessibilityService() {
 
     private suspend fun typeStepwise(basePrefix: String, text: String, delayMs: Long): Boolean {
         if (text.isEmpty()) return true
-        val chunks = splitUnicodeChars(text)
+        val chunks = splitUnicodeGraphemes(text)
         var current = basePrefix
         var usePasteFallback = false
 
@@ -337,18 +370,6 @@ class PilotAccessibilityService : AccessibilityService() {
             }
         }
         return true
-    }
-
-    private fun splitUnicodeChars(text: String): List<String> {
-        val out = ArrayList<String>(text.length)
-        var i = 0
-        while (i < text.length) {
-            val cp = text.codePointAt(i)
-            val count = Character.charCount(cp)
-            out.add(text.substring(i, i + count))
-            i += count
-        }
-        return out
     }
 
     private fun readExistingNodeText(node: AccessibilityNodeInfo): String {
@@ -447,7 +468,7 @@ class PilotAccessibilityService : AccessibilityService() {
         if (depth > 40) return null
         if (node.isEditable && node.isEnabled) return node
         for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
+            val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
             val match = findFirstEditable(child, depth + 1)
             if (match != null) return match
         }

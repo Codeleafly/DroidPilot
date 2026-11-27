@@ -68,7 +68,9 @@ class FlavorStorageImpl : StorageBridge {
     }
 
     private fun parseSegments(relativePath: String): List<String> {
-        val segments = relativePath.split('/').filter { it.isNotBlank() && it != "." }
+        require('\u0000' !in relativePath) { "Path must not contain NUL byte." }
+        val normalized = relativePath.replace('\\', '/')
+        val segments = normalized.split('/').filter { it.isNotBlank() && it != "." }
         if (segments.any { it == ".." }) {
             throw SecurityException("Parent directory traversal (..) is forbidden: $relativePath")
         }

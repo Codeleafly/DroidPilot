@@ -1,6 +1,7 @@
 package dev.droidpilot.app.accessibility
 
 import dev.droidpilot.app.protocol.ComboStepSpec
+import dev.droidpilot.app.protocol.CommandValidator
 import dev.droidpilot.app.security.PausedByUserException
 import dev.droidpilot.app.security.SafetyGate
 import kotlinx.coroutines.flow.StateFlow
@@ -58,6 +59,9 @@ object ComboPlanner {
         require(count in 1..MAX_COMBO_STEPS) { "Burst count must be in 1..$MAX_COMBO_STEPS." }
         require(intervalMs in 0L..10_000L) { "Burst intervalMs must be in 0..10000." }
         require(durationMs in 1L..5_000L) { "Burst durationMs must be in 1..5000." }
+        if (jitter != null) {
+            require(jitter in 0..200) { "Burst jitter must be in 0..200." }
+        }
         val totalMs = count * durationMs + (count - 1) * intervalMs
         require(totalMs <= MAX_COMBO_DURATION_MS) {
             "Burst total duration (${totalMs}ms) exceeds ${MAX_COMBO_DURATION_MS}ms."
@@ -89,31 +93,70 @@ object ComboPlanner {
             }
             when (step.type) {
                 "tap" -> {
-                    require(step.x != null && step.y != null) { "steps[$idx] tap requires x and y." }
+                    val x = step.x ?: throw IllegalArgumentException("steps[$idx] tap requires x.")
+                    val y = step.y ?: throw IllegalArgumentException("steps[$idx] tap requires y.")
+                    require(x in 0..100_000 && y in 0..100_000) { "steps[$idx] tap coordinates out of range." }
                     val dur = step.durationMs ?: 50L
                     require(dur in 1L..MAX_COMBO_DURATION_MS) { "steps[$idx] durationMs out of range." }
+                    if (step.jitter != null) require(step.jitter in 0..200) { "steps[$idx] jitter out of range." }
                 }
                 "swipe" -> {
-                    require(step.x1 != null && step.y1 != null && step.x2 != null && step.y2 != null) {
-                        "steps[$idx] swipe requires x1, y1, x2, y2."
+                    val x1 = step.x1 ?: throw IllegalArgumentException("steps[$idx] swipe requires x1.")
+                    val y1 = step.y1 ?: throw IllegalArgumentException("steps[$idx] swipe requires y1.")
+                    val x2 = step.x2 ?: throw IllegalArgumentException("steps[$idx] swipe requires x2.")
+                    val y2 = step.y2 ?: throw IllegalArgumentException("steps[$idx] swipe requires y2.")
+                    require(x1 in 0..100_000 && y1 in 0..100_000 && x2 in 0..100_000 && y2 in 0..100_000) {
+                        "steps[$idx] swipe coordinates out of range."
                     }
                     val dur = step.durationMs ?: 300L
                     require(dur in 1L..MAX_COMBO_DURATION_MS) { "steps[$idx] durationMs out of range." }
+                    if (step.curve != null) require(step.curve in -2_000..2_000) { "steps[$idx] curve out of range." }
+                    if (step.jitter != null) require(step.jitter in 0..200) { "steps[$idx] jitter out of range." }
                 }
                 "multi_tap" -> {
                     val pts = step.points ?: throw IllegalArgumentException("steps[$idx] multi_tap requires points.")
-                    require(pts.size in 2..10) { "steps[$idx] multi_tap requires 2..10 points." }
+                    require(pts.size in 2..GestureEngine.MAX_STROKES_PER_GESTURE) {
+                        "steps[$idx] multi_tap requires 2..${GestureEngine.MAX_STROKES_PER_GESTURE} points."
+                    }
+                    for (pt in pts) {
+                        require(pt.size == 2 && pt[0].isFinite() && pt[1].isFinite() && pt[0] in 0f..100_000f && pt[1] in 0f..100_000f) {
+                            "steps[$idx] multi_tap point must be finite [x, y] in 0..100000."
+                        }
+                    }
+                    val dur = step.durationMs ?: 50L
+                    require(dur in 1L..MAX_COMBO_DURATION_MS) { "steps[$idx] durationMs out of range." }
                     require(step.staggerMs in 0L..5_000L) { "steps[$idx] staggerMs out of range." }
+                    if (step.jitter != null) require(step.jitter in 0..200) { "steps[$idx] jitter out of range." }
+                    require((pts.size - 1) * step.staggerMs + dur <= MAX_COMBO_DURATION_MS) {
+                        "steps[$idx] multi_tap total span exceeds ${MAX_COMBO_DURATION_MS}ms."
+                    }
                 }
                 "wait" -> {
                     val dur = step.durationMs ?: throw IllegalArgumentException("steps[$idx] wait requires durationMs.")
                     require(dur in 1L..30_000L) { "steps[$idx] wait durationMs must be in 1..30000." }
                 }
                 "key" -> {
-                    require(!step.key.isNullOrBlank()) { "steps[$idx] key requires non-empty key." }
+                    val rawKey = step.key ?: throw IllegalArgumentException("steps[$idx] key requires non-empty key.")
+                    require(rawKey.uppercase() in CommandValidator.ALLOWED_KEYS) {
+                        "steps[$idx] invalid key '$rawKey'."
+                    }
                 }
                 "joystick" -> {
-                    require(step.x != null && step.y != null) { "steps[$idx] joystick requires x and y." }
+                    val jx = step.x ?: throw IllegalArgumentException("steps[$idx] joystick requires x.")
+                    val jy = step.y ?: throw IllegalArgumentException("steps[$idx] joystick requires y.")
+                    GestureEngine.validateJoystickParams(
+                        x = jx,
+                        y = jy,
+                        angleDeg = step.angle,
+                        distance = step.distance,
+                        dx = step.dx,
+                        dy = step.dy,
+                        waypoints = step.waypoints,
+                        moveMs = step.moveMs,
+                        holdMs = step.holdMs ?: 500L,
+                        buttons = step.buttons ?: emptyList(),
+                        jitter = step.jitter,
+                    )
                 }
             }
             totalEstimatedMs += estimateStepDurationMs(step)

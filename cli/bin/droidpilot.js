@@ -131,6 +131,7 @@ function wantsJsonFlag(argv) {
   ]);
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
+    if (arg === '--') break;
     if (arg === '--json') return true;
     if (valueFlags.has(arg)) {
       i += 1;

@@ -6,6 +6,7 @@ import dev.droidpilot.app.accessibility.ComboStepExecutor
 import dev.droidpilot.app.accessibility.FocusCandidate
 import dev.droidpilot.app.accessibility.GestureEngine
 import dev.droidpilot.app.accessibility.NavDirection
+import dev.droidpilot.app.accessibility.PilotAccessibilityService
 import dev.droidpilot.app.accessibility.UiNavigator
 import dev.droidpilot.app.accessibility.Vec2
 import dev.droidpilot.app.protocol.ComboStepSpec
@@ -13,7 +14,10 @@ import dev.droidpilot.app.protocol.GestureSegmentSpec
 import dev.droidpilot.app.protocol.GestureStrokeSpec
 import dev.droidpilot.app.protocol.JoystickButtonSpec
 import dev.droidpilot.app.security.PausedByUserException
+import dev.droidpilot.app.security.SafetyGate
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
@@ -343,5 +347,211 @@ class GamingInputAndComboTest {
         assertNull(UiNavigator.pickNextFocusIndex(grid, 0, NavDirection.LEFT))
         assertEquals(1, UiNavigator.pickNextFocusIndex(grid, 0, NavDirection.NEXT))
         assertEquals(0, UiNavigator.pickNextFocusIndex(grid, 3, NavDirection.NEXT))
+    }
+
+    @Test
+    fun uiNavigator_handlesNullEmptyAndOverflowBoundsGracefully() {
+        assertNull(UiNavigator.pickNextFocusIndex(null, 0, NavDirection.DOWN))
+        assertNull(UiNavigator.pickNextFocusIndex(emptyList(), -1, NavDirection.NEXT))
+
+        val huge = listOf(
+            FocusCandidate(0, Int.MAX_VALUE - 10, 100, Int.MAX_VALUE, 200, isFocused = true),
+            FocusCandidate(1, Int.MAX_VALUE - 10, 500, Int.MAX_VALUE, 600, isFocused = false),
+        )
+        assertEquals(1, UiNavigator.pickNextFocusIndex(huge, 0, NavDirection.DOWN))
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun gestureSegments_rejectsUncontinuedWillContinueStroke() {
+        GestureEngine.planGestureSegments(
+            segments = listOf(
+                GestureSegmentSpec(
+                    strokes = listOf(
+                        GestureStrokeSpec(
+                            id = "s1",
+                            points = listOf(listOf(100f, 100f), listOf(200f, 200f)),
+                            willContinue = true,
+                        ),
+                    ),
+                ),
+                GestureSegmentSpec(
+                    strokes = listOf(
+                        GestureStrokeSpec(
+                            points = listOf(listOf(200f, 200f), listOf(300f, 300f)),
+                        ),
+                    ),
+                ),
+            ),
+            screenWidth = 1080,
+            screenHeight = 2400,
+        )
+    }
+
+    @Test
+    fun dispatchSegmentsWithAdapter_releasesActiveContinuationsOnPauseCancelAndFailure() = runTest {
+        val joystickSegs = GestureEngine.buildJoystickSegments(
+            x = 240,
+            y = 1800,
+            angleDeg = 0.0,
+            distance = 120,
+            moveMs = 120L,
+            holdMs = 500L,
+            buttons = listOf(
+                JoystickButtonSpec(x = 950, y = 1800, atMs = 100L, durationMs = 80L),
+            ),
+            human = false,
+            screenWidth = 1080,
+            screenHeight = 2400,
+        )
+
+        // 1. Pause triggers right after seg0 completes -> both id:joy and id:btn_0 must be released
+        var paused = false
+        val releasedOnPause = mutableListOf<List<Pair<String, Vec2>>>()
+        val pauseAdapter = object : GestureEngine.GestureSegmentAdapter {
+            override val supportsContinue: Boolean = true
+            override suspend fun dispatchSegment(
+                strokes: List<GestureEngine.PreparedStroke>,
+                screenWidth: Int,
+                screenHeight: Int,
+            ): Boolean {
+                paused = true
+                return true
+            }
+
+            override suspend fun releaseActiveContinuations(
+                activeKeys: List<Pair<String, Vec2>>,
+                screenWidth: Int,
+                screenHeight: Int,
+            ) {
+                releasedOnPause.add(activeKeys)
+            }
+        }
+        val pauseResult = runCatching {
+            GestureEngine.dispatchSegmentsWithAdapter(
+                adapter = pauseAdapter,
+                segments = joystickSegs,
+                screenWidth = 1080,
+                screenHeight = 2400,
+                isPaused = { paused },
+            )
+        }
+        assertTrue(pauseResult.exceptionOrNull() is PausedByUserException)
+        assertEquals(1, releasedOnPause.size)
+        assertEquals(setOf("id:joy", "id:btn_0"), releasedOnPause[0].map { it.first }.toSet())
+
+        // 2. Cancellation during seg1 releases seg0 continuations in NonCancellable
+        val releasedOnCancel = mutableListOf<List<Pair<String, Vec2>>>()
+        var segCallCount = 0
+        val cancelAdapter = object : GestureEngine.GestureSegmentAdapter {
+            override val supportsContinue: Boolean = true
+            override suspend fun dispatchSegment(
+                strokes: List<GestureEngine.PreparedStroke>,
+                screenWidth: Int,
+                screenHeight: Int,
+            ): Boolean {
+                segCallCount += 1
+                if (segCallCount == 2) throw CancellationException("Disconnected")
+                return true
+            }
+
+            override suspend fun releaseActiveContinuations(
+                activeKeys: List<Pair<String, Vec2>>,
+                screenWidth: Int,
+                screenHeight: Int,
+            ) {
+                releasedOnCancel.add(activeKeys)
+            }
+        }
+        val cancelResult = runCatching {
+            GestureEngine.dispatchSegmentsWithAdapter(
+                adapter = cancelAdapter,
+                segments = joystickSegs,
+                screenWidth = 1080,
+                screenHeight = 2400,
+                isPaused = { false },
+            )
+        }
+        assertTrue(cancelResult.exceptionOrNull() is CancellationException)
+        assertEquals(1, releasedOnCancel.size)
+        assertEquals(setOf("id:joy", "id:btn_0"), releasedOnCancel[0].map { it.first }.toSet())
+
+        // 3. Failure (false) on seg1 releases seg0 continuations
+        val releasedOnFail = mutableListOf<List<Pair<String, Vec2>>>()
+        var failCallCount = 0
+        val failAdapter = object : GestureEngine.GestureSegmentAdapter {
+            override val supportsContinue: Boolean = true
+            override suspend fun dispatchSegment(
+                strokes: List<GestureEngine.PreparedStroke>,
+                screenWidth: Int,
+                screenHeight: Int,
+            ): Boolean {
+                failCallCount += 1
+                return failCallCount == 1
+            }
+
+            override suspend fun releaseActiveContinuations(
+                activeKeys: List<Pair<String, Vec2>>,
+                screenWidth: Int,
+                screenHeight: Int,
+            ) {
+                releasedOnFail.add(activeKeys)
+            }
+        }
+        val failOutcome = GestureEngine.dispatchSegmentsWithAdapter(
+            adapter = failAdapter,
+            segments = joystickSegs,
+            screenWidth = 1080,
+            screenHeight = 2400,
+            isPaused = { false },
+        )
+        assertFalse(failOutcome)
+        assertEquals(1, releasedOnFail.size)
+
+        // 4. Normal completion does NOT invoke releaseActiveContinuations
+        val releasedOnSuccess = mutableListOf<List<Pair<String, Vec2>>>()
+        val okAdapter = object : GestureEngine.GestureSegmentAdapter {
+            override val supportsContinue: Boolean = true
+            override suspend fun dispatchSegment(
+                strokes: List<GestureEngine.PreparedStroke>,
+                screenWidth: Int,
+                screenHeight: Int,
+            ): Boolean = true
+
+            override suspend fun releaseActiveContinuations(
+                activeKeys: List<Pair<String, Vec2>>,
+                screenWidth: Int,
+                screenHeight: Int,
+            ) {
+                releasedOnSuccess.add(activeKeys)
+            }
+        }
+        assertTrue(
+            GestureEngine.dispatchSegmentsWithAdapter(
+                adapter = okAdapter,
+                segments = joystickSegs,
+                screenWidth = 1080,
+                screenHeight = 2400,
+                isPaused = { false },
+            ),
+        )
+        assertTrue(releasedOnSuccess.isEmpty())
+    }
+
+    @Test
+    fun splitUnicodeGraphemes_preservesMultiByteAndCombiningSequences() {
+        val graphemes = PilotAccessibilityService.splitUnicodeGraphemes("hi 🚀 café")
+        assertEquals(listOf("h", "i", " ", "🚀", " ", "c", "a", "f", "é"), graphemes)
+        val decomposed = PilotAccessibilityService.splitUnicodeGraphemes("e\u0301x")
+        assertEquals(listOf("e\u0301", "x"), decomposed)
+        assertTrue(PilotAccessibilityService.splitUnicodeGraphemes("").isEmpty())
+    }
+
+    @Test
+    fun safetyGate_recordLogHandlesConcurrentUpdatesSafely() = runTest {
+        val jobs = (1..25).map { idx ->
+            async { SafetyGate.recordLog("cmd-$idx", idx % 2 == 0) }
+        }
+        jobs.awaitAll()
+        assertEquals(25, SafetyGate.recentLogs.value.size)
     }
 }

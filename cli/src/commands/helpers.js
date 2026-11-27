@@ -1,9 +1,14 @@
 import { parseArgs } from 'node:util';
 import { DEFAULT_TIMEOUT_MS } from '../config.js';
 import { sendIpcCommand } from '../ipc/client.js';
-import { ERROR_CODES, ProtocolError } from '../protocol/schema.js';
+import { ERROR_CODES, ProtocolError, validateCommandParams } from '../protocol/schema.js';
 
-const NEGATIVE_NUM_RE = /^-\d+(?:\.\d+)?$/;
+function shouldAttachDashValue(next) {
+  if (typeof next !== 'string' || !next.startsWith('-') || next === '-') return false;
+  // Never swallow long options (--foo) or short help/version flags (-h, -v)
+  if (next.startsWith('--') || next === '-h' || next === '-v') return false;
+  return true;
+}
 
 function normalizeNegativeOptionValues(args, fullOptions) {
   const out = [];
@@ -22,7 +27,7 @@ function normalizeNegativeOptionValues(args, fullOptions) {
     if (arg.startsWith('--') && !arg.includes('=')) {
       const optName = arg.slice(2);
       const spec = fullOptions[optName];
-      if (spec?.type === 'string' && i + 1 < args.length && NEGATIVE_NUM_RE.test(args[i + 1])) {
+      if (spec?.type === 'string' && i + 1 < args.length && shouldAttachDashValue(args[i + 1])) {
         out.push(`${arg}=${args[i + 1]}`);
         i += 1;
         continue;
@@ -106,7 +111,7 @@ export function parsePointPair(raw, flagName = 'point') {
 }
 
 export function parseTimeoutMs(rawTimeout, fallback = DEFAULT_TIMEOUT_MS) {
-  return parseIntOpt(rawTimeout, 'timeout', { min: 100, max: 300_000, defaultValue: fallback });
+  return parseIntOpt(rawTimeout, 'timeout', { min: 100, max: 900_000, defaultValue: fallback });
 }
 
 export function formatTimestampSlug(date = new Date()) {
@@ -147,6 +152,7 @@ export function buildSmartConnectUrl({ host, port, publicUrl, pairingCode }) {
 }
 
 export async function dispatchDeviceCommand({ action, params = {}, timeoutMs = DEFAULT_TIMEOUT_MS, binaryBuffer = null, binaryKind, binaryMime }) {
+  validateCommandParams(action, params);
   const res = await sendIpcCommand({
     action,
     params,

@@ -133,7 +133,17 @@ export async function startDaemonInstance({
 
 async function spawnDetachedDaemon(rawArgs, { stateDir, json }) {
   const binPath = fileURLToPath(new URL('../../bin/droidpilot.js', import.meta.url));
-  const filteredArgs = rawArgs.filter((a) => a !== '--daemon');
+  const valueFlags = new Set(['--host', '--port', '--public-url', '--out-dir', '--idle-timeout', '--timeout']);
+  const filteredArgs = [];
+  for (let i = 0; i < rawArgs.length; i++) {
+    const a = rawArgs[i];
+    if (a === '--daemon') continue;
+    filteredArgs.push(a);
+    if (valueFlags.has(a) && i + 1 < rawArgs.length) {
+      i += 1;
+      filteredArgs.push(rawArgs[i]);
+    }
+  }
   await fs.mkdir(stateDir, { recursive: true, mode: 0o700 });
   const logPath = path.join(stateDir, 'daemon.log');
   const logFd = fsSync.openSync(logPath, 'a');

@@ -365,6 +365,12 @@ test('E2E daemon + HMAC auth + reconnect + CLI screenshot into ./screenshots_dro
   const typeRun = await runCli(['type', '--text', 'gg wp', '--mode', 'step', '--delay-ms', '10', '--clear', '--submit', '--json']);
   assert.equal(JSON.parse(typeRun.stdout).ok, true);
 
+  const dashTextRun = await runCli(['type', '--text', '-foo', '--json']);
+  assert.equal(JSON.parse(dashTextRun.stdout).ok, true);
+
+  const negJoyRun = await runCli(['joystick', '--x', '240', '--y', '1800', '--dx', '-120', '--dy', '-40', '--json']);
+  assert.equal(JSON.parse(negJoyRun.stdout).ok, true);
+
   const keyRun = await runCli(['key', '--key', 'LOCK_SCREEN', '--json']);
   assert.equal(JSON.parse(keyRun.stdout).ok, true);
 
@@ -429,6 +435,8 @@ test('E2E daemon + HMAC auth + reconnect + CLI screenshot into ./screenshots_dro
   assert.equal(recordedCommands.some((c) => c.command === 'combo' && Array.isArray(c.params.steps) && c.params.steps.length === 3), true);
   assert.equal(recordedCommands.some((c) => c.command === 'gesture' && Array.isArray(c.params.segments) && c.params.segments.length === 2), true);
   assert.equal(recordedCommands.some((c) => c.command === 'type' && c.params.mode === 'step' && c.params.delayMs === 10), true);
+  assert.equal(recordedCommands.some((c) => c.command === 'type' && c.params.text === '-foo'), true);
+  assert.equal(recordedCommands.some((c) => c.command === 'joystick' && c.params.dx === -120 && c.params.dy === -40), true);
   assert.equal(recordedCommands.some((c) => c.command === 'key' && c.params.key === 'LOCK_SCREEN'), true);
 
   // 7. Stop daemon via CLI
@@ -496,4 +504,62 @@ test('fails pending commands immediately on abrupt disconnect and ignores out-of
   const res = await daemon.wsServer.sendCommand('screenshot', { includeUi: false, method: 'auto' }, { timeoutMs: 5000 });
   assert.equal(res.ok, false);
   assert.equal(res.error.code, ERROR_CODES.ERR_DEVICE_OFFLINE);
+});
+
+test('auto-scales IPC timeout for long joystick/combo/step-type durations and serializes state file writes', async (t) => {
+  const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'droidpilot-timeout-'));
+  const stateDir = path.join(workDir, '.state');
+  t.after(async () => {
+    await fs.rm(workDir, { recursive: true, force: true });
+  });
+
+  const daemon = await startDaemonInstance({
+    host: '127.0.0.1',
+    port: 0,
+    stateDir,
+    heartbeatIntervalMs: 0,
+  });
+  t.after(async () => {
+    await daemon.stop('test_cleanup');
+  });
+
+  // Trigger rapid concurrent writeStateFile() calls and verify state file stays valid JSON
+  await Promise.all([
+    daemon.ipcServer.writeStateFile(),
+    daemon.ipcServer.writeStateFile(),
+    daemon.ipcServer.writeStateFile(),
+  ]);
+  const stateRaw = JSON.parse(await fs.readFile(path.join(stateDir, 'daemon.json'), 'utf8'));
+  assert.equal(stateRaw.pid, process.pid);
+
+  // Spy on wsServer.sendCommand to verify auto-calculated timeoutMs exceeds long command durations
+  const observedTimeouts = [];
+  const origSend = daemon.wsServer.sendCommand.bind(daemon.wsServer);
+  daemon.wsServer.sendCommand = async (command, params, options) => {
+    observedTimeouts.push({ command, timeoutMs: options?.timeoutMs });
+    return { ok: true, data: { mocked: true } };
+  };
+  t.after(() => {
+    daemon.wsServer.sendCommand = origSend;
+  });
+
+  const runCli = (args) =>
+    execFileAsync(process.execPath, [CLI_BIN, ...args], {
+      cwd: workDir,
+      env: { ...process.env, DROIDPILOT_HOME: stateDir },
+    });
+
+  // 55s hold + 5s move = 60,000ms -> timeoutMs must be >= 70,000ms
+  await runCli(['joystick', '--x', '240', '--y', '1800', '--dx', '100', '--dy', '0', '--move-ms', '5000', '--hold-ms', '55000', '--json']);
+  // 20 chars * (1000ms + 25ms) = 20,500ms -> timeoutMs must be >= 30,500ms
+  await runCli(['type', '--text', 'abcdefghijklmnopqrst', '--mode', 'step', '--delay-ms', '1000', '--json']);
+  // 500ms * 50 taps + 49 * 500ms = 49,500ms -> timeoutMs must be >= 59,500ms
+  await runCli(['rapid-tap', '--x', '500', '--y', '500', '--count', '50', '--duration-ms', '500', '--interval-ms', '500', '--json']);
+
+  assert.equal(observedTimeouts[0].command, 'joystick');
+  assert.ok(observedTimeouts[0].timeoutMs >= 70_000, `Expected >=70000ms, got ${observedTimeouts[0].timeoutMs}`);
+  assert.equal(observedTimeouts[1].command, 'type');
+  assert.ok(observedTimeouts[1].timeoutMs >= 30_500, `Expected >=30500ms, got ${observedTimeouts[1].timeoutMs}`);
+  assert.equal(observedTimeouts[2].command, 'combo');
+  assert.ok(observedTimeouts[2].timeoutMs >= 59_500, `Expected >=59500ms, got ${observedTimeouts[2].timeoutMs}`);
 });

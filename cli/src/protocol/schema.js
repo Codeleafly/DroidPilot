@@ -220,12 +220,12 @@ function validateStrokeSpec(stroke, label, { allowContinuations = false, prevCon
   assertOptionalBoolean(stroke.smooth, `${label}.smooth`);
   assertOptionalBoolean(stroke.willContinue, `${label}.willContinue`);
 
-  if (stroke.id !== undefined && (typeof stroke.id !== 'string' || stroke.id.trim().length === 0 || stroke.id.length > 64)) {
+  if (stroke.id !== undefined && (typeof stroke.id !== 'string' || stroke.id.trim().length === 0 || stroke.id.length > 64 || stroke.id === '__anonymous__')) {
     throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `${label}.id must be a non-empty string (<= 64 chars).`);
   }
   if (
     stroke.continuesFrom !== undefined &&
-    (typeof stroke.continuesFrom !== 'string' || stroke.continuesFrom.trim().length === 0 || stroke.continuesFrom.length > 64)
+    (typeof stroke.continuesFrom !== 'string' || stroke.continuesFrom.trim().length === 0 || stroke.continuesFrom.length > 64 || stroke.continuesFrom === '__anonymous__')
   ) {
     throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `${label}.continuesFrom must be a non-empty string.`);
   }
@@ -457,6 +457,16 @@ export function validateCommandParams(command, params = {}) {
             });
             segmentMaxEnd = Math.max(segmentMaxEnd, strokeEnd);
 
+            if (
+              sIdx > 0 &&
+              prevContinuedIds.has('__anonymous__') &&
+              stroke.continuesFrom === undefined &&
+              seg.strokes.length === 1 &&
+              (stroke.startMs ?? 0) === 0
+            ) {
+              usedContinuations.add('__anonymous__');
+            }
+
             if (stroke.id !== undefined) {
               if (segmentIds.has(stroke.id)) {
                 throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `Segment[${sIdx}] has duplicate stroke id "${stroke.id}".`);
@@ -480,6 +490,13 @@ export function validateCommandParams(command, params = {}) {
                 nextContinuedIds.add('__anonymous__');
               }
             }
+          }
+          if (sIdx > 0 && usedContinuations.size !== prevContinuedIds.size) {
+            const missing = Array.from(prevContinuedIds).filter((id) => !usedContinuations.has(id));
+            throw new ProtocolError(
+              ERROR_CODES.ERR_INVALID_PAYLOAD,
+              `Segment[${sIdx}] must continue all willContinue strokes from Segment[${sIdx - 1}] (missing: ${missing.join(', ')}).`,
+            );
           }
           totalDurationMs += segmentMaxEnd;
           if (totalDurationMs > MAX_GESTURE_DURATION_MS) {

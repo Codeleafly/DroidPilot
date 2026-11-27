@@ -101,7 +101,8 @@ object UiTreeSerializer {
 
         val count = node.childCount
         for (i in 0 until count) {
-            val child = node.getChild(i) ?: continue
+            if (out.size >= 1500) break
+            val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
             collectNodes(child, out, depth + 1)
         }
     }

@@ -85,6 +85,7 @@ class FlavorStorageImpl : StorageBridge {
     }
 
     override fun read(context: Context, relativePath: String): ByteArray {
+        require(relativePath.trim().trimStart('/').isNotEmpty()) { "Target file path cannot be empty." }
         val file = resolveSafe(context, relativePath)
         if (!file.exists() || !file.isFile) {
             throw FileNotFoundException("File not found: $relativePath")
@@ -93,6 +94,7 @@ class FlavorStorageImpl : StorageBridge {
     }
 
     override fun write(context: Context, relativePath: String, bytes: ByteArray): Long {
+        require(relativePath.trim().trimStart('/').isNotEmpty()) { "Target file path cannot be empty." }
         val file = resolveSafe(context, relativePath)
         file.parentFile?.mkdirs()
         file.writeBytes(bytes)
@@ -100,6 +102,7 @@ class FlavorStorageImpl : StorageBridge {
     }
 
     override fun mkdir(context: Context, relativePath: String): Boolean {
+        require(relativePath.trim().trimStart('/').isNotEmpty()) { "Target directory path cannot be empty." }
         val dir = resolveSafe(context, relativePath)
         return dir.exists() || dir.mkdirs()
     }
