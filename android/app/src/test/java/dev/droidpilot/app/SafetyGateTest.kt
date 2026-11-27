@@ -74,4 +74,14 @@ class SafetyGateTest {
         assertFalse(job.await())
         assertTrue(dismissedId == activeId)
     }
+
+    @Test
+    fun awaitDelayUnlessPaused_abortsImmediatelyOnPause() = runTest {
+        SafetyGate.setPaused(false)
+        val waiting = async { SafetyGate.awaitDelayUnlessPaused(10_000L) }
+        delay(50L)
+        SafetyGate.setPaused(true)
+        assertFalse(waiting.await())
+        assertTrue(testScheduler.currentTime < 500L)
+    }
 }

@@ -198,13 +198,18 @@ All action commands support `--json` (structured stdout for AI agents) and `--ti
 | :--- | :--- | :--- |
 | **`screenshot`** | `[--out-dir ./screenshots_droidC] [--name <prefix>] [--no-ui] [--method auto\|accessibility\|projection]` | Captures PNG screenshot + paired UI hierarchy JSON; writes `<dir>/<name>.png` and `<dir>/<name>.json`. Prints paths cleanly (or JSON with `screenshot_path`, `ui_json_path`, `element_count`, `screen`). |
 | **`ui-tree`** | `[--out-dir ...] [--stdout] [--include-all]` | Fast UI hierarchy dump (without PNG) with exact bounding boxes & centers. |
-| **`tap`** | `--x <int> --y <int> [--duration <ms>]` | Single-finger tap at exact pixel coordinates (or long-press if `--duration >= 400`). |
-| **`long-press`** | `--x <int> --y <int> [--duration 600]` | Convenience wrapper for long press at `(x, y)`. |
-| **`swipe`** | `--x1 <int> --y1 <int> --x2 <int> --y2 <int> [--duration 300]` | Smooth swipe/scroll stroke between two points. |
+| **`tap`** | `--x <int> --y <int> [--duration <ms>] [--human] [--jitter <px>]` | Single-finger tap at pixel coordinates with optional human jitter/duration variance. |
+| **`long-press`** | `--x <int> --y <int> [--duration 600] [--human] [--jitter <px>]` | Convenience wrapper for long press at `(x, y)`. |
+| **`swipe`** | `--x1 <int> --y1 <int> --x2 <int> --y2 <int> [--duration 300] [--human] [--curve <int>] [--jitter <px>]` | Smooth straight or curved quadratic Bezier swipe stroke. |
 | **`pinch`** | `--x <int> --y <int> --scale <float> [--spread 250] [--duration 350]` | **2-finger multi-touch zoom**: `scale > 1.0` pinches out (zoom in); `scale < 1.0` pinches in (zoom out) centered at `(x, y)`. |
-| **`gesture`** | `--strokes '<json>'` | Arbitrary multi-finger multi-stroke gesture JSON (array of strokes, each with `points: [[x,y], ...]`, `startMs`, `durationMs`). |
-| **`type`** | `--text "<string>" [--clear] [--submit]` | Types text into focused Accessibility node (`ACTION_SET_TEXT` + clipboard paste fallback for apps blocking `SET_TEXT`). |
-| **`key`** | `--key HOME\|BACK\|RECENTS\|NOTIFICATIONS\|QUICK_SETTINGS\|POWER_DIALOG\|ENTER` | Triggers `AccessibilityService.performGlobalAction(...)` or input action. |
+| **`gesture`** | `(--strokes '<json>' \| --segments '<json>') [--smooth]` | Arbitrary multi-finger multi-stroke or chained multi-segment gesture JSON (supports `smooth`, `willContinue`, `continuesFrom`). |
+| **`multi-tap`** | `(--points '[[x,y],...]' \| --point x,y ...) [--duration 50] [--stagger-ms 0] [--human] [--jitter <px>]` | Simultaneous 2..10 finger taps in a single `GestureDescription`. |
+| **`joystick`** | `--x <int> --y <int> (--angle <deg> --distance <px> \| --dx <int> --dy <int> \| --waypoints '[[x,y],...]') [--move-ms 120] [--hold-ms 500] [--buttons '<json>'] [--human] [--jitter <px>]` | Virtual thumbstick move + directional hold chained with concurrent action buttons (`0`=right, `90`=up). |
+| **`two-finger-swipe`** | `--x1 <int> --y1 <int> --x2 <int> --y2 <int> [--spacing 140] [--duration 350] [--human] [--jitter <px>]` | Parallel 2-finger swipe for camera, map, or system gestures. |
+| **`rotate`** | `--x <int> --y <int> --angle <deg> [--radius 200] [--start-angle 0] [--duration 400] [--human]` | 2-finger simultaneous rotational arc around `(x, y)`. |
+| **`combo` / `rapid-tap`** | `(--steps '<json>' \| --x <int> --y <int> --count <1..50> [--interval-ms 40] [--duration-ms 30] [--jitter <px>] [--human])` | High-speed on-device burst or choreographed sequence (`tap`, `swipe`, `multi_tap`, `wait`, `key`, `joystick`; max 50 steps, 60s cap, instant pause abort). |
+| **`type`** | `--text "<string>" [--clear] [--submit] [--mode auto\|paste\|step] [--delay-ms <ms>]` | Types text into focused Accessibility node (`SET_TEXT`, clipboard `PASTE`, or incremental `step` mode) with reliable clear/submit. |
+| **`key`** | `--key HOME\|BACK\|RECENTS\|NOTIFICATIONS\|QUICK_SETTINGS\|POWER_DIALOG\|ENTER\|LOCK_SCREEN\|TAKE_SCREENSHOT\|DPAD_*\|TAB\|ESCAPE` | Triggers `AccessibilityService.performGlobalAction(...)`, IME enter, or node focus traversal. |
 | **`launch`** | `--package <pkg>` or `--component <pkg/act>` | Launches installed app via Android `PackageManager.getLaunchIntentForPackage`. |
 | **`open-url`** | `--url "<https://...>"` | Fires `Intent.ACTION_VIEW` on the device. |
 | **`audio`** | `--duration <1..60> [--source internal\|mic] [--out-dir ./audio_droidC]` | Records WAV clip using `AudioPlaybackCapture` (Android 10+) or mic fallback and saves `.wav` locally. |

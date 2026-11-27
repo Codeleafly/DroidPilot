@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.view.Display
@@ -12,10 +13,15 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.annotation.RequiresApi
 import dev.droidpilot.app.protocol.UiElementDto
+import dev.droidpilot.app.security.PausedByUserException
+import dev.droidpilot.app.security.SafetyGate
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -73,70 +79,311 @@ class PilotAccessibilityService : AccessibilityService() {
 
     fun performNamedGlobalAction(key: String): Boolean {
         val normalized = key.uppercase()
-        if (normalized == "ENTER") {
-            val root = rootInActiveWindow
-            val target = findFocusNode(root) ?: root?.let { findFirstEditable(it) }
-            if (target != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                if (target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)) {
+        when (normalized) {
+            "HOME" -> return performGlobalAction(GLOBAL_ACTION_HOME)
+            "BACK" -> return performGlobalAction(GLOBAL_ACTION_BACK)
+            "RECENTS" -> return performGlobalAction(GLOBAL_ACTION_RECENTS)
+            "NOTIFICATIONS" -> return performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
+            "QUICK_SETTINGS" -> return performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
+            "POWER_DIALOG" -> return performGlobalAction(GLOBAL_ACTION_POWER_DIALOG)
+            "LOCK_SCREEN" -> {
+                return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
+                } else {
+                    false
+                }
+            }
+            "TAKE_SCREENSHOT" -> {
+                return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)
+                } else {
+                    false
+                }
+            }
+            "ENTER" -> return performEnterAction()
+            "ESCAPE" -> return performEscapeAction()
+            "TAB" -> return moveFocus(NavDirection.NEXT)
+            "DPAD_UP" -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    performGlobalAction(GLOBAL_ACTION_DPAD_UP)
+                ) {
                     return true
                 }
+                return moveFocus(NavDirection.UP)
             }
-            return false
-        }
-        val actionId = when (normalized) {
-            "HOME" -> GLOBAL_ACTION_HOME
-            "BACK" -> GLOBAL_ACTION_BACK
-            "RECENTS" -> GLOBAL_ACTION_RECENTS
-            "NOTIFICATIONS" -> GLOBAL_ACTION_NOTIFICATIONS
-            "QUICK_SETTINGS" -> GLOBAL_ACTION_QUICK_SETTINGS
-            "POWER_DIALOG" -> GLOBAL_ACTION_POWER_DIALOG
+            "DPAD_DOWN" -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    performGlobalAction(GLOBAL_ACTION_DPAD_DOWN)
+                ) {
+                    return true
+                }
+                return moveFocus(NavDirection.DOWN)
+            }
+            "DPAD_LEFT" -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    performGlobalAction(GLOBAL_ACTION_DPAD_LEFT)
+                ) {
+                    return true
+                }
+                return moveFocus(NavDirection.LEFT)
+            }
+            "DPAD_RIGHT" -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    performGlobalAction(GLOBAL_ACTION_DPAD_RIGHT)
+                ) {
+                    return true
+                }
+                return moveFocus(NavDirection.RIGHT)
+            }
+            "DPAD_CENTER" -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    performGlobalAction(GLOBAL_ACTION_DPAD_CENTER)
+                ) {
+                    return true
+                }
+                val root = rootInActiveWindow ?: return false
+                val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                    ?: root.findFocus(AccessibilityNodeInfo.FOCUS_ACCESSIBILITY)
+                    ?: return false
+                return focused.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            }
             else -> return false
         }
-        return performGlobalAction(actionId)
     }
 
-    fun typeText(text: String, clear: Boolean, submit: Boolean): Boolean {
+    private fun performEnterAction(): Boolean {
+        val root = rootInActiveWindow
+        val target = findFocusNode(root) ?: root?.let { findFirstEditable(it) }
+        if (target != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)) {
+                return true
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (performGlobalAction(GLOBAL_ACTION_DPAD_CENTER)) {
+                return true
+            }
+        }
+        if (target != null && !target.isEditable && target.isClickable) {
+            return target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        }
+        return false
+    }
+
+    private fun performEscapeAction(): Boolean {
+        val root = rootInActiveWindow
+        var node = findFocusNode(root) ?: root?.findFocus(AccessibilityNodeInfo.FOCUS_ACCESSIBILITY)
+        while (node != null) {
+            if (node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_DISMISS }) {
+                if (node.performAction(AccessibilityNodeInfo.ACTION_DISMISS)) return true
+            }
+            node = node.parent
+        }
+        return performGlobalAction(GLOBAL_ACTION_BACK)
+    }
+
+    private fun moveFocus(direction: NavDirection): Boolean {
         val root = rootInActiveWindow ?: return false
-        val target = findFocusNode(root) ?: findFirstEditable(root) ?: return false
+        val rawNodes = mutableListOf<AccessibilityNodeInfo>()
+        collectFocusableNodes(root, rawNodes, depth = 0)
+        if (rawNodes.isEmpty()) return false
 
-        target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-        val existingText = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && target.isShowingHintText) {
-            ""
-        } else {
-            target.text?.toString().orEmpty()
+        val focusedInput = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        val focusedA11y = root.findFocus(AccessibilityNodeInfo.FOCUS_ACCESSIBILITY)
+        var currentIndex = -1
+
+        val candidates = rawNodes.mapIndexed { idx, node ->
+            val rect = Rect()
+            node.getBoundsInScreen(rect)
+            val isCur = node == focusedInput || node == focusedA11y || node.isFocused || node.isAccessibilityFocused
+            if (isCur && currentIndex < 0) {
+                currentIndex = idx
+            }
+            FocusCandidate(
+                id = idx,
+                left = rect.left,
+                top = rect.top,
+                right = rect.right,
+                bottom = rect.bottom,
+                isFocused = isCur,
+            )
         }
-        val payloadText = if (clear) text else existingText + text
 
-        val args = Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, payloadText)
+        val nextIdx = UiNavigator.pickNextFocusIndex(candidates, currentIndex, direction) ?: return false
+        val target = rawNodes[nextIdx]
+        return target.performAction(AccessibilityNodeInfo.ACTION_FOCUS) ||
+            target.performAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS)
+    }
+
+    private fun collectFocusableNodes(node: AccessibilityNodeInfo, out: MutableList<AccessibilityNodeInfo>, depth: Int) {
+        if (depth > 60 || out.size >= 500) return
+        if (node.isVisibleToUser && node.isEnabled && (node.isFocusable || node.isClickable)) {
+            val rect = Rect()
+            node.getBoundsInScreen(rect)
+            if (rect.width() > 0 && rect.height() > 0) {
+                out.add(node)
+            }
         }
-        var applied = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            collectFocusableNodes(child, out, depth + 1)
+        }
+    }
 
-        // Fallback to clipboard paste for custom WebViews or editors blocking ACTION_SET_TEXT
-        if (!applied) {
-            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            if (clipboard != null) {
-                if (clear) {
-                    val emptyArgs = Bundle().apply {
-                        putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
-                    }
-                    if (!target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, emptyArgs) && existingText.isNotEmpty()) {
-                        val selArgs = Bundle().apply {
-                            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
-                            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, existingText.length)
-                        }
-                        target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
-                    }
-                }
-                clipboard.setPrimaryClip(ClipData.newPlainText("droidpilot_input", text))
-                applied = target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+    suspend fun typeText(
+        text: String,
+        clear: Boolean,
+        submit: Boolean,
+        mode: String = "auto",
+        delayMs: Long = 0L,
+    ): Boolean {
+        if (SafetyGate.isPaused.value) throw PausedByUserException()
+
+        val normalizedMode = mode.lowercase()
+        val initialTarget = withContext(Dispatchers.Main) {
+            val root = rootInActiveWindow ?: return@withContext null
+            val node = findFocusNode(root) ?: findFirstEditable(root) ?: return@withContext null
+            node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            node
+        } ?: return false
+
+        val existingText = withContext(Dispatchers.Main) {
+            readExistingNodeText(initialTarget)
+        }
+
+        if (clear) {
+            withContext(Dispatchers.Main) {
+                clearNodeText(initialTarget, existingText)
             }
         }
 
-        if (applied && submit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        val basePrefix = if (clear) "" else existingText
+        val applied = when (normalizedMode) {
+            "paste" -> {
+                if (text.isEmpty()) {
+                    true
+                } else {
+                    withContext(Dispatchers.Main) {
+                        pasteIntoNode(initialTarget, text)
+                    }
+                }
+            }
+            "step" -> {
+                typeStepwise(
+                    basePrefix = basePrefix,
+                    text = text,
+                    delayMs = delayMs.coerceIn(0L, 2_000L),
+                )
+            }
+            else -> {
+                val payloadText = basePrefix + text
+                withContext(Dispatchers.Main) {
+                    val setOk = setNodeText(initialTarget, payloadText)
+                    if (setOk) {
+                        true
+                    } else if (text.isEmpty()) {
+                        clear
+                    } else {
+                        pasteIntoNode(initialTarget, text)
+                    }
+                }
+            }
+        }
+
+        if (applied && submit) {
+            delay(30L)
+            if (SafetyGate.isPaused.value) throw PausedByUserException()
+            withContext(Dispatchers.Main) {
+                val refreshedRoot = rootInActiveWindow
+                val target = findFocusNode(refreshedRoot) ?: refreshedRoot?.let { findFirstEditable(it) } ?: initialTarget
+                val imeSubmitted = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                    target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                if (!imeSubmitted) {
+                    performEnterAction()
+                }
+            }
         }
         return applied
+    }
+
+    private suspend fun typeStepwise(basePrefix: String, text: String, delayMs: Long): Boolean {
+        if (text.isEmpty()) return true
+        val chunks = splitUnicodeChars(text)
+        var current = basePrefix
+        var usePasteFallback = false
+
+        for ((idx, ch) in chunks.withIndex()) {
+            if (SafetyGate.isPaused.value) throw PausedByUserException()
+            current += ch
+            val stepOk = withContext(Dispatchers.Main) {
+                val root = rootInActiveWindow ?: return@withContext false
+                val target = findFocusNode(root) ?: findFirstEditable(root) ?: return@withContext false
+                if (!usePasteFallback) {
+                    val ok = setNodeText(target, current)
+                    if (ok) {
+                        true
+                    } else {
+                        usePasteFallback = true
+                        pasteIntoNode(target, ch)
+                    }
+                } else {
+                    pasteIntoNode(target, ch)
+                }
+            }
+            if (!stepOk) return false
+            if (delayMs > 0L && idx < chunks.lastIndex) {
+                val keepGoing = SafetyGate.awaitDelayUnlessPaused(delayMs)
+                if (!keepGoing) throw PausedByUserException()
+            }
+        }
+        return true
+    }
+
+    private fun splitUnicodeChars(text: String): List<String> {
+        val out = ArrayList<String>(text.length)
+        var i = 0
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            val count = Character.charCount(cp)
+            out.add(text.substring(i, i + count))
+            i += count
+        }
+        return out
+    }
+
+    private fun readExistingNodeText(node: AccessibilityNodeInfo): String {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node.isShowingHintText) {
+            ""
+        } else {
+            node.text?.toString().orEmpty()
+        }
+    }
+
+    private fun setNodeText(node: AccessibilityNodeInfo, value: String): Boolean {
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value)
+        }
+        return node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+    }
+
+    private fun clearNodeText(node: AccessibilityNodeInfo, existingText: String): Boolean {
+        if (setNodeText(node, "")) return true
+        if (existingText.isEmpty()) return false
+        val selArgs = Bundle().apply {
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, existingText.length)
+        }
+        node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+        if (node.performAction(AccessibilityNodeInfo.ACTION_CUT)) return true
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return false
+        clipboard.setPrimaryClip(ClipData.newPlainText("droidpilot_clear", ""))
+        return node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+    }
+
+    private fun pasteIntoNode(node: AccessibilityNodeInfo, text: String): Boolean {
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return false
+        clipboard.setPrimaryClip(ClipData.newPlainText("droidpilot_input", text))
+        return node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
     }
 
     @RequiresApi(Build.VERSION_CODES.R)

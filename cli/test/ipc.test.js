@@ -311,12 +311,62 @@ test('E2E daemon + HMAC auth + reconnect + CLI screenshot into ./screenshots_dro
   assert.equal(savedUi.activePackage, 'com.android.settings');
   assert.deepEqual(savedUi.elements[0].center, { x: 550, y: 465 });
 
-  // 6. Run tap, pinch, audio, files write/read, status
-  const tapRun = await runCli(['tap', '--x', '550', '--y', '465', '--json']);
+  // 6. Run tap, pinch, gaming & advanced input commands, audio, files write/read, status
+  const tapRun = await runCli(['tap', '--x', '550', '--y', '465', '--human', '--jitter', '4', '--json']);
   assert.equal(JSON.parse(tapRun.stdout).ok, true);
+
+  const swipeRun = await runCli(['swipe', '--x1', '540', '--y1', '1500', '--x2', '540', '--y2', '600', '--human', '--curve', '-45', '--jitter', '5', '--json']);
+  assert.equal(JSON.parse(swipeRun.stdout).ok, true);
 
   const pinchRun = await runCli(['pinch', '--x', '540', '--y', '1200', '--scale', '1.8', '--json']);
   assert.equal(JSON.parse(pinchRun.stdout).ok, true);
+
+  const multiTapRun = await runCli(['multi-tap', '--point', '250,1700', '--point', '950,1800', '--stagger-ms', '15', '--human', '--json']);
+  assert.equal(JSON.parse(multiTapRun.stdout).ok, true);
+
+  const joystickRun = await runCli([
+    'joystick',
+    '--x', '240',
+    '--y', '1800',
+    '--angle', '90',
+    '--distance', '150',
+    '--move-ms', '120',
+    '--hold-ms', '500',
+    '--buttons', '[{"x":920,"y":1750,"atMs":150,"durationMs":60}]',
+    '--json',
+  ]);
+  assert.equal(JSON.parse(joystickRun.stdout).ok, true);
+
+  const twoFingerRun = await runCli(['two-finger-swipe', '--x1', '540', '--y1', '1400', '--x2', '540', '--y2', '700', '--spacing', '160', '--human', '--json']);
+  assert.equal(JSON.parse(twoFingerRun.stdout).ok, true);
+
+  const rotateRun = await runCli(['rotate', '--x', '540', '--y', '1200', '--angle', '-90', '--radius', '220', '--json']);
+  assert.equal(JSON.parse(rotateRun.stdout).ok, true);
+
+  const rapidTapRun = await runCli(['rapid-tap', '--x', '920', '--y', '1750', '--count', '4', '--interval-ms', '30', '--duration-ms', '25', '--jitter', '3', '--json']);
+  assert.equal(JSON.parse(rapidTapRun.stdout).ok, true);
+
+  const comboRun = await runCli([
+    'combo',
+    '--steps',
+    '[{"type":"tap","x":200,"y":400},{"type":"wait","durationMs":50},{"type":"key","key":"DPAD_DOWN"}]',
+    '--json',
+  ]);
+  assert.equal(JSON.parse(comboRun.stdout).ok, true);
+
+  const segGestureRun = await runCli([
+    'gesture',
+    '--segments',
+    '[{"strokes":[{"id":"s1","points":[[200,800],[400,800]],"durationMs":150,"smooth":true,"willContinue":true}]},{"strokes":[{"continuesFrom":"s1","points":[[400,800],[600,600]],"durationMs":150}]}]',
+    '--json',
+  ]);
+  assert.equal(JSON.parse(segGestureRun.stdout).ok, true);
+
+  const typeRun = await runCli(['type', '--text', 'gg wp', '--mode', 'step', '--delay-ms', '10', '--clear', '--submit', '--json']);
+  assert.equal(JSON.parse(typeRun.stdout).ok, true);
+
+  const keyRun = await runCli(['key', '--key', 'LOCK_SCREEN', '--json']);
+  assert.equal(JSON.parse(keyRun.stdout).ok, true);
 
   const audioRun = await runCli(['audio', '--duration', '2', '--json']);
   const audioJson = JSON.parse(audioRun.stdout);
@@ -370,6 +420,16 @@ test('E2E daemon + HMAC auth + reconnect + CLI screenshot into ./screenshots_dro
 
   // Verify commands received on device
   assert.equal(recordedCommands.some((c) => c.command === 'pinch' && c.params.scale === 1.8), true);
+  assert.equal(recordedCommands.some((c) => c.command === 'swipe' && c.params.curve === -45 && c.params.human === true), true);
+  assert.equal(recordedCommands.some((c) => c.command === 'multi_tap' && c.params.points.length === 2 && c.params.staggerMs === 15), true);
+  assert.equal(recordedCommands.some((c) => c.command === 'joystick' && c.params.angle === 90 && c.params.buttons.length === 1), true);
+  assert.equal(recordedCommands.some((c) => c.command === 'two_finger_swipe' && c.params.spacing === 160), true);
+  assert.equal(recordedCommands.some((c) => c.command === 'rotate' && c.params.angle === -90), true);
+  assert.equal(recordedCommands.some((c) => c.command === 'combo' && c.params.count === 4), true);
+  assert.equal(recordedCommands.some((c) => c.command === 'combo' && Array.isArray(c.params.steps) && c.params.steps.length === 3), true);
+  assert.equal(recordedCommands.some((c) => c.command === 'gesture' && Array.isArray(c.params.segments) && c.params.segments.length === 2), true);
+  assert.equal(recordedCommands.some((c) => c.command === 'type' && c.params.mode === 'step' && c.params.delayMs === 10), true);
+  assert.equal(recordedCommands.some((c) => c.command === 'key' && c.params.key === 'LOCK_SCREEN'), true);
 
   // 7. Stop daemon via CLI
   const stopRun = await runCli(['stop', '--json']);

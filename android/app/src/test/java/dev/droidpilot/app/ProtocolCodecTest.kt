@@ -2,10 +2,13 @@ package dev.droidpilot.app
 
 import dev.droidpilot.app.protocol.BinaryFrameCodec
 import dev.droidpilot.app.protocol.BinaryFrameMetadata
+import dev.droidpilot.app.protocol.ComboStepSpec
+import dev.droidpilot.app.protocol.GestureSegmentSpec
 import dev.droidpilot.app.protocol.ProtocolJson
 import dev.droidpilot.app.protocol.WsEnvelope
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ProtocolCodecTest {
@@ -40,5 +43,21 @@ class ProtocolCodecTest {
         assertEquals("auth_challenge", env.type)
         assertEquals("abc123", env.nonce)
         assertEquals(1795800000L, env.serverTs)
+    }
+
+    @Test
+    fun gamingDtos_decodeChainedSegmentsAndComboSteps() {
+        val segRaw = """[{"strokes":[{"id":"s1","points":[[100,200],[300,200]],"smooth":true,"willContinue":true}]},{"strokes":[{"continuesFrom":"s1","points":[[300,200],[300,400]]}]}]"""
+        val segments = ProtocolJson.json.decodeFromString<List<GestureSegmentSpec>>(segRaw)
+        assertEquals(2, segments.size)
+        assertTrue(segments[0].strokes[0].willContinue)
+        assertTrue(segments[0].strokes[0].smooth)
+        assertEquals("s1", segments[1].strokes[0].continuesFrom)
+
+        val comboRaw = """[{"type":"joystick","x":240,"y":1800,"angle":90,"distance":150,"buttons":[{"x":900,"y":1750,"atMs":100,"durationMs":60}]},{"type":"wait","durationMs":120},{"type":"key","key":"DPAD_CENTER"}]"""
+        val steps = ProtocolJson.json.decodeFromString<List<ComboStepSpec>>(comboRaw)
+        assertEquals(3, steps.size)
+        assertEquals(1, steps[0].buttons?.size)
+        assertEquals("DPAD_CENTER", steps[2].key)
     }
 }

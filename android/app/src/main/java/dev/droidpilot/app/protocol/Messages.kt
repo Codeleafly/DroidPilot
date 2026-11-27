@@ -137,6 +137,49 @@ data class GestureStrokeSpec(
     val points: List<List<Float>>,
     val startMs: Long = 0L,
     val durationMs: Long = 300L,
+    val smooth: Boolean = false,
+    val willContinue: Boolean = false,
+    val id: String? = null,
+    val continuesFrom: String? = null,
+)
+
+@Serializable
+data class GestureSegmentSpec(
+    val strokes: List<GestureStrokeSpec>,
+)
+
+@Serializable
+data class JoystickButtonSpec(
+    val x: Int,
+    val y: Int,
+    val atMs: Long = 0L,
+    val durationMs: Long = 50L,
+)
+
+@Serializable
+data class ComboStepSpec(
+    val type: String,
+    val x: Int? = null,
+    val y: Int? = null,
+    val x1: Int? = null,
+    val y1: Int? = null,
+    val x2: Int? = null,
+    val y2: Int? = null,
+    val durationMs: Long? = null,
+    val human: Boolean = false,
+    val jitter: Int? = null,
+    val curve: Int? = null,
+    val points: List<List<Float>>? = null,
+    val staggerMs: Long = 0L,
+    val key: String? = null,
+    val angle: Double? = null,
+    val distance: Int? = null,
+    val dx: Int? = null,
+    val dy: Int? = null,
+    val waypoints: List<List<Float>>? = null,
+    val moveMs: Long? = null,
+    val holdMs: Long? = null,
+    val buttons: List<JoystickButtonSpec>? = null,
 )
 
 @Serializable

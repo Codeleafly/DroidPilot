@@ -27,6 +27,9 @@ import androidx.core.content.IntentCompat
 import dev.droidpilot.app.BuildConfig
 import dev.droidpilot.app.MainActivity
 import dev.droidpilot.app.R
+import dev.droidpilot.app.accessibility.ComboPlanner
+import dev.droidpilot.app.accessibility.ComboRunner
+import dev.droidpilot.app.accessibility.ComboStepExecutor
 import dev.droidpilot.app.accessibility.GestureEngine
 import dev.droidpilot.app.accessibility.PilotAccessibilityService
 import dev.droidpilot.app.capture.AudioBlockedException
@@ -40,13 +43,18 @@ import dev.droidpilot.app.network.ConnectionState
 import dev.droidpilot.app.network.ConnectionUiStatus
 import dev.droidpilot.app.network.PilotWsClient
 import dev.droidpilot.app.protocol.CmdErrorDto
+import dev.droidpilot.app.protocol.ComboStepSpec
 import dev.droidpilot.app.protocol.DeviceStatusMsg
 import dev.droidpilot.app.protocol.ErrorCodes
+import dev.droidpilot.app.protocol.GestureSegmentSpec
 import dev.droidpilot.app.protocol.GestureStrokeSpec
+import dev.droidpilot.app.protocol.JoystickButtonSpec
 import dev.droidpilot.app.protocol.PermissionsState
 import dev.droidpilot.app.protocol.ProtocolJson
 import dev.droidpilot.app.security.HmacAuth
+import dev.droidpilot.app.security.PausedByUserException
 import dev.droidpilot.app.security.SafetyGate
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -560,7 +568,9 @@ class PilotForegroundService : Service() {
                     val y = params["y"]?.jsonPrimitive?.intOrNull ?: throw IllegalArgumentException("Missing y")
                     val defaultDur = if (command == "long_press") 600L else 50L
                     val durationMs = params["durationMs"]?.jsonPrimitive?.longOrNull ?: defaultDur
-                    val ok = GestureEngine.tap(acc, x, y, durationMs, screen.width, screen.height)
+                    val human = params["human"]?.jsonPrimitive?.booleanOrNull ?: false
+                    val jitter = params["jitter"]?.jsonPrimitive?.intOrNull
+                    val ok = GestureEngine.tap(acc, x, y, durationMs, screen.width, screen.height, human, jitter)
                     buildJsonObject { put("dispatched", ok); put("x", x); put("y", y) }
                 }
 
@@ -572,7 +582,10 @@ class PilotForegroundService : Service() {
                     val x2 = params["x2"]?.jsonPrimitive?.intOrNull ?: throw IllegalArgumentException("Missing x2")
                     val y2 = params["y2"]?.jsonPrimitive?.intOrNull ?: throw IllegalArgumentException("Missing y2")
                     val durationMs = params["durationMs"]?.jsonPrimitive?.longOrNull ?: 300L
-                    val ok = GestureEngine.swipe(acc, x1, y1, x2, y2, durationMs, screen.width, screen.height)
+                    val human = params["human"]?.jsonPrimitive?.booleanOrNull ?: false
+                    val curve = params["curve"]?.jsonPrimitive?.intOrNull
+                    val jitter = params["jitter"]?.jsonPrimitive?.intOrNull
+                    val ok = GestureEngine.swipe(acc, x1, y1, x2, y2, durationMs, screen.width, screen.height, human, curve, jitter)
                     buildJsonObject { put("dispatched", ok) }
                 }
 
@@ -591,10 +604,186 @@ class PilotForegroundService : Service() {
                 "gesture" -> {
                     val acc = requireAccessibility()
                     val screen = ScreenCaptureManager.getScreenInfo(this)
-                    val strokesJson = params["strokes"] as? JsonArray ?: throw IllegalArgumentException("Missing strokes")
-                    val strokes = ProtocolJson.json.decodeFromJsonElement<List<GestureStrokeSpec>>(strokesJson)
-                    val ok = GestureEngine.customGesture(acc, strokes, screen.width, screen.height)
-                    buildJsonObject { put("dispatched", ok); put("strokeCount", strokes.size) }
+                    val segmentsJson = params["segments"] as? JsonArray
+                    if (segmentsJson != null) {
+                        val segments = ProtocolJson.json.decodeFromJsonElement<List<GestureSegmentSpec>>(segmentsJson)
+                        val ok = GestureEngine.customGestureSegments(acc, segments, screen.width, screen.height)
+                        buildJsonObject { put("dispatched", ok); put("segmentCount", segments.size) }
+                    } else {
+                        val strokesJson = params["strokes"] as? JsonArray ?: throw IllegalArgumentException("Missing strokes or segments")
+                        val strokes = ProtocolJson.json.decodeFromJsonElement<List<GestureStrokeSpec>>(strokesJson)
+                        val ok = GestureEngine.customGesture(acc, strokes, screen.width, screen.height)
+                        buildJsonObject { put("dispatched", ok); put("strokeCount", strokes.size) }
+                    }
+                }
+
+                "multi_tap" -> {
+                    val acc = requireAccessibility()
+                    val screen = ScreenCaptureManager.getScreenInfo(this)
+                    val ptsJson = params["points"] as? JsonArray ?: throw IllegalArgumentException("Missing points")
+                    val points = ProtocolJson.json.decodeFromJsonElement<List<List<Float>>>(ptsJson)
+                    val durationMs = params["durationMs"]?.jsonPrimitive?.longOrNull ?: 50L
+                    val staggerMs = params["staggerMs"]?.jsonPrimitive?.longOrNull ?: 0L
+                    val human = params["human"]?.jsonPrimitive?.booleanOrNull ?: false
+                    val jitter = params["jitter"]?.jsonPrimitive?.intOrNull
+                    val ok = GestureEngine.multiTap(acc, points, durationMs, staggerMs, human, jitter, screen.width, screen.height)
+                    buildJsonObject { put("dispatched", ok); put("fingerCount", points.size) }
+                }
+
+                "joystick" -> {
+                    val acc = requireAccessibility()
+                    val screen = ScreenCaptureManager.getScreenInfo(this)
+                    val x = params["x"]?.jsonPrimitive?.intOrNull ?: throw IllegalArgumentException("Missing x")
+                    val y = params["y"]?.jsonPrimitive?.intOrNull ?: throw IllegalArgumentException("Missing y")
+                    val angle = params["angle"]?.jsonPrimitive?.doubleOrNull
+                    val distance = params["distance"]?.jsonPrimitive?.intOrNull
+                    val dx = params["dx"]?.jsonPrimitive?.intOrNull
+                    val dy = params["dy"]?.jsonPrimitive?.intOrNull
+                    val waypoints = (params["waypoints"] as? JsonArray)?.let {
+                        ProtocolJson.json.decodeFromJsonElement<List<List<Float>>>(it)
+                    }
+                    val moveMs = params["moveMs"]?.jsonPrimitive?.longOrNull
+                    val holdMs = params["holdMs"]?.jsonPrimitive?.longOrNull ?: 500L
+                    val buttons = (params["buttons"] as? JsonArray)?.let {
+                        ProtocolJson.json.decodeFromJsonElement<List<JoystickButtonSpec>>(it)
+                    } ?: emptyList()
+                    val human = params["human"]?.jsonPrimitive?.booleanOrNull ?: false
+                    val jitter = params["jitter"]?.jsonPrimitive?.intOrNull
+                    val ok = GestureEngine.joystick(
+                        service = acc,
+                        x = x,
+                        y = y,
+                        angleDeg = angle,
+                        distance = distance,
+                        dx = dx,
+                        dy = dy,
+                        waypoints = waypoints,
+                        moveMs = moveMs,
+                        holdMs = holdMs,
+                        buttons = buttons,
+                        human = human,
+                        jitter = jitter,
+                        screenWidth = screen.width,
+                        screenHeight = screen.height,
+                    )
+                    buildJsonObject { put("dispatched", ok); put("buttonCount", buttons.size) }
+                }
+
+                "two_finger_swipe" -> {
+                    val acc = requireAccessibility()
+                    val screen = ScreenCaptureManager.getScreenInfo(this)
+                    val x1 = params["x1"]?.jsonPrimitive?.intOrNull ?: throw IllegalArgumentException("Missing x1")
+                    val y1 = params["y1"]?.jsonPrimitive?.intOrNull ?: throw IllegalArgumentException("Missing y1")
+                    val x2 = params["x2"]?.jsonPrimitive?.intOrNull ?: throw IllegalArgumentException("Missing x2")
+                    val y2 = params["y2"]?.jsonPrimitive?.intOrNull ?: throw IllegalArgumentException("Missing y2")
+                    val spacing = params["spacing"]?.jsonPrimitive?.intOrNull ?: 140
+                    val durationMs = params["durationMs"]?.jsonPrimitive?.longOrNull ?: 350L
+                    val human = params["human"]?.jsonPrimitive?.booleanOrNull ?: false
+                    val jitter = params["jitter"]?.jsonPrimitive?.intOrNull
+                    val ok = GestureEngine.twoFingerSwipe(acc, x1, y1, x2, y2, spacing, durationMs, human, jitter, screen.width, screen.height)
+                    buildJsonObject { put("dispatched", ok); put("spacing", spacing) }
+                }
+
+                "rotate" -> {
+                    val acc = requireAccessibility()
+                    val screen = ScreenCaptureManager.getScreenInfo(this)
+                    val x = params["x"]?.jsonPrimitive?.intOrNull ?: throw IllegalArgumentException("Missing x")
+                    val y = params["y"]?.jsonPrimitive?.intOrNull ?: throw IllegalArgumentException("Missing y")
+                    val angle = params["angle"]?.jsonPrimitive?.doubleOrNull ?: throw IllegalArgumentException("Missing angle")
+                    val radius = params["radius"]?.jsonPrimitive?.intOrNull ?: 200
+                    val startAngle = params["startAngle"]?.jsonPrimitive?.doubleOrNull ?: 0.0
+                    val durationMs = params["durationMs"]?.jsonPrimitive?.longOrNull ?: 400L
+                    val human = params["human"]?.jsonPrimitive?.booleanOrNull ?: false
+                    val ok = GestureEngine.rotate(acc, x, y, angle, radius, startAngle, durationMs, human, screen.width, screen.height)
+                    buildJsonObject { put("dispatched", ok); put("angle", angle) }
+                }
+
+                "combo" -> {
+                    val acc = requireAccessibility()
+                    val screen = ScreenCaptureManager.getScreenInfo(this)
+                    val stepsJson = params["steps"] as? JsonArray
+                    val items = if (stepsJson != null) {
+                        val steps = ProtocolJson.json.decodeFromJsonElement<List<ComboStepSpec>>(stepsJson)
+                        ComboPlanner.planSteps(steps)
+                    } else {
+                        val x = params["x"]?.jsonPrimitive?.intOrNull ?: throw IllegalArgumentException("Missing x")
+                        val y = params["y"]?.jsonPrimitive?.intOrNull ?: throw IllegalArgumentException("Missing y")
+                        val count = params["count"]?.jsonPrimitive?.intOrNull ?: throw IllegalArgumentException("Missing count")
+                        val intervalMs = params["intervalMs"]?.jsonPrimitive?.longOrNull ?: 40L
+                        val durationMs = params["durationMs"]?.jsonPrimitive?.longOrNull ?: 30L
+                        val jitter = params["jitter"]?.jsonPrimitive?.intOrNull
+                        val human = params["human"]?.jsonPrimitive?.booleanOrNull ?: false
+                        ComboPlanner.planBurst(x, y, count, intervalMs, durationMs, jitter, human)
+                    }
+                    val runResult = ComboRunner.execute(
+                        items = items,
+                        isPausedFlow = SafetyGate.isPaused,
+                        executor = object : ComboStepExecutor {
+                            override suspend fun executeStep(step: ComboStepSpec): Boolean {
+                                return when (step.type) {
+                                    "tap" -> GestureEngine.tap(
+                                        acc,
+                                        step.x!!,
+                                        step.y!!,
+                                        step.durationMs ?: 50L,
+                                        screen.width,
+                                        screen.height,
+                                        step.human,
+                                        step.jitter,
+                                    )
+                                    "swipe" -> GestureEngine.swipe(
+                                        acc,
+                                        step.x1!!,
+                                        step.y1!!,
+                                        step.x2!!,
+                                        step.y2!!,
+                                        step.durationMs ?: 300L,
+                                        screen.width,
+                                        screen.height,
+                                        step.human,
+                                        step.curve,
+                                        step.jitter,
+                                    )
+                                    "multi_tap" -> GestureEngine.multiTap(
+                                        acc,
+                                        step.points!!,
+                                        step.durationMs ?: 50L,
+                                        step.staggerMs,
+                                        step.human,
+                                        step.jitter,
+                                        screen.width,
+                                        screen.height,
+                                    )
+                                    "key" -> withContext(Dispatchers.Main) {
+                                        acc.performNamedGlobalAction(step.key!!)
+                                    }
+                                    "joystick" -> GestureEngine.joystick(
+                                        service = acc,
+                                        x = step.x!!,
+                                        y = step.y!!,
+                                        angleDeg = step.angle,
+                                        distance = step.distance,
+                                        dx = step.dx,
+                                        dy = step.dy,
+                                        waypoints = step.waypoints,
+                                        moveMs = step.moveMs,
+                                        holdMs = step.holdMs ?: 500L,
+                                        buttons = step.buttons ?: emptyList(),
+                                        human = step.human,
+                                        jitter = step.jitter,
+                                        screenWidth = screen.width,
+                                        screenHeight = screen.height,
+                                    )
+                                    else -> false
+                                }
+                            }
+                        },
+                    )
+                    buildJsonObject {
+                        put("completedSteps", runResult.completedSteps)
+                        put("totalSteps", runResult.totalSteps)
+                        put("dispatched", runResult.allSucceeded)
+                    }
                 }
 
                 "type" -> {
@@ -602,16 +791,18 @@ class PilotForegroundService : Service() {
                     val text = params["text"]?.jsonPrimitive?.contentOrNull ?: throw IllegalArgumentException("Missing text")
                     val clear = params["clear"]?.jsonPrimitive?.booleanOrNull ?: false
                     val submit = params["submit"]?.jsonPrimitive?.booleanOrNull ?: false
-                    val ok = withContext(Dispatchers.Main) {
-                        acc.typeText(text, clear, submit)
-                    }
-                    buildJsonObject { put("typed", ok); put("length", text.length) }
+                    val mode = params["mode"]?.jsonPrimitive?.contentOrNull ?: "auto"
+                    val delayMs = params["delayMs"]?.jsonPrimitive?.longOrNull ?: if (mode == "step") 35L else 0L
+                    val ok = acc.typeText(text, clear, submit, mode, delayMs)
+                    buildJsonObject { put("typed", ok); put("length", text.length); put("mode", mode) }
                 }
 
                 "key" -> {
                     val acc = requireAccessibility()
                     val key = params["key"]?.jsonPrimitive?.contentOrNull ?: throw IllegalArgumentException("Missing key")
-                    val ok = acc.performNamedGlobalAction(key)
+                    val ok = withContext(Dispatchers.Main) {
+                        acc.performNamedGlobalAction(key)
+                    }
                     buildJsonObject { put("performed", ok); put("key", key.uppercase()) }
                 }
 
@@ -761,7 +952,9 @@ class PilotForegroundService : Service() {
             SafetyGate.recordLog(command, true)
             wsClient.sendCommandResponse(id = id, ok = true, data = data)
         } catch (t: Throwable) {
+            if (t is CancellationException) throw t
             val code = when (t) {
+                is PausedByUserException -> ErrorCodes.ERR_PAUSED_BY_USER
                 is AccessibilityDisabledException -> ErrorCodes.ERR_ACCESSIBILITY_DISABLED
                 is MediaProjectionRequiredException -> ErrorCodes.ERR_MEDIA_PROJECTION_REQUIRED
                 is AudioBlockedException -> ErrorCodes.ERR_AUDIO_BLOCKED_BY_APP

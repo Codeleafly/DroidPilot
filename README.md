@@ -124,14 +124,20 @@ All action commands support `--json` for structured machine output and `--timeou
 - `droidc ui-tree [--out-dir ./screenshots_droidC] [--name <prefix>] [--stdout] [--include-all] [--json]`
 - `droidc audio [--duration <1..60>] [--source internal|mic] [--out-dir ./audio_droidC] [--name <prefix>] [--json]`
 
-### Touch, Gestures & Input
-- `droidc tap --x <int> --y <int> [--duration <ms>] [--json]`
-- `droidc long-press --x <int> --y <int> [--duration 600] [--json]`
-- `droidc swipe --x1 <int> --y1 <int> --x2 <int> --y2 <int> [--duration 300] [--json]`
+### Touch, Gaming & Input
+- `droidc tap --x <int> --y <int> [--duration <ms>] [--human] [--jitter <px>] [--json]`
+- `droidc long-press --x <int> --y <int> [--duration 600] [--human] [--jitter <px>] [--json]`
+- `droidc swipe --x1 <int> --y1 <int> --x2 <int> --y2 <int> [--duration 300] [--human] [--curve <int>] [--jitter <px>] [--json]`
 - `droidc pinch --x <int> --y <int> --scale <float> [--spread 250] [--duration 350] [--json]`
-- `droidc gesture --strokes '[{"points":[[200,800],[600,800]],"startMs":0,"durationMs":300}]' [--json]`
-- `droidc type --text "<string>" [--clear] [--submit] [--json]`
-- `droidc key --key HOME|BACK|RECENTS|NOTIFICATIONS|QUICK_SETTINGS|POWER_DIALOG|ENTER [--json]`
+- `droidc gesture (--strokes '<json>' | --segments '<json>') [--smooth] [--json]` (supports `smooth`, `willContinue`, and `continuesFrom` chaining on API 26+)
+- `droidc multi-tap (--points '[[x1,y1],[x2,y2],...]' | --point x,y --point x,y) [--duration 50] [--stagger-ms 0] [--human] [--jitter <px>] [--json]`
+- `droidc joystick --x <int> --y <int> (--angle <deg> --distance <px> | --dx <int> --dy <int> | --waypoints '[[x,y],...]') [--move-ms 120] [--hold-ms 500] [--buttons '[{"x":900,"y":1800,"atMs":150,"durationMs":60}]'] [--human] [--jitter <px>] [--json]` (`--angle`: `0`=right, `90`=up, `180`=left, `270`=down)
+- `droidc two-finger-swipe --x1 <int> --y1 <int> --x2 <int> --y2 <int> [--spacing 140] [--duration 350] [--human] [--jitter <px>] [--json]`
+- `droidc rotate --x <int> --y <int> --angle <deg> [--radius 200] [--start-angle 0] [--duration 400] [--human] [--json]`
+- `droidc combo (--steps '<json>' | --x <int> --y <int> --count <1..50> [--interval-ms 40] [--duration-ms 30] [--jitter <px>] [--human]) [--json]` (on-device sequence of `tap`, `swipe`, `multi_tap`, `wait`, `key`, `joystick`; max 50 steps, 60s cap, instant pause/disconnect abort)
+- `droidc rapid-tap --x <int> --y <int> [--count 5] [--interval-ms 40] [--duration-ms 30] [--jitter <px>] [--human] [--json]`
+- `droidc type --text "<string>" [--clear] [--submit] [--mode auto|paste|step] [--delay-ms <ms>] [--json]`
+- `droidc key --key HOME|BACK|RECENTS|NOTIFICATIONS|QUICK_SETTINGS|POWER_DIALOG|ENTER|LOCK_SCREEN|TAKE_SCREENSHOT|DPAD_UP|DPAD_DOWN|DPAD_LEFT|DPAD_RIGHT|DPAD_CENTER|TAB|ESCAPE [--json]`
 
 ### Apps, Device & Files
 - `droidc launch (--package <pkg> | --component <pkg/activity>) [--json]`

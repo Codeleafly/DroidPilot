@@ -24,12 +24,18 @@ async function runCli(args, env = {}) {
   }
 }
 
-test('prints --help and --version cleanly', async () => {
+test('prints --help and --version cleanly including gaming commands', async () => {
   const help = await runCli(['--help']);
   assert.equal(help.code, 0);
   assert.match(help.stdout, /DroidPilot CLI/);
   assert.match(help.stdout, /screenshot/);
   assert.match(help.stdout, /pinch/);
+  assert.match(help.stdout, /multi-tap/);
+  assert.match(help.stdout, /joystick/);
+  assert.match(help.stdout, /two-finger-swipe/);
+  assert.match(help.stdout, /rotate/);
+  assert.match(help.stdout, /combo/);
+  assert.match(help.stdout, /rapid-tap/);
 
   const ver = await runCli(['--version']);
   assert.equal(ver.code, 0);
@@ -38,6 +44,11 @@ test('prints --help and --version cleanly', async () => {
   const shotHelp = await runCli(['screenshot', '--help']);
   assert.equal(shotHelp.code, 0);
   assert.match(shotHelp.stdout, /--out-dir/);
+
+  const joyHelp = await runCli(['joystick', '--help']);
+  assert.equal(joyHelp.code, 0);
+  assert.match(joyHelp.stdout, /--hold-ms/);
+  assert.match(joyHelp.stdout, /--buttons/);
 });
 
 test('buildSmartConnectUrl formats localhost, 0.0.0.0, and wss:// public-url correctly', () => {
@@ -66,7 +77,7 @@ test('sanitizeBaseName rejects empty and dot-traversal names', () => {
   assert.throws(() => sanitizeBaseName(''), (err) => err instanceof ProtocolError && err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
 });
 
-test('validates CLI arguments and emits structured --json errors', async () => {
+test('validates CLI arguments, negative numeric flags, and emits structured --json errors', async () => {
   const missingX = await runCli(['tap', '--y', '100', '--json']);
   assert.equal(missingX.code, 2);
   const parsed1 = JSON.parse(missingX.stdout);
@@ -81,6 +92,18 @@ test('validates CLI arguments and emits structured --json errors', async () => {
   assert.equal(badKey.code, 2);
   assert.equal(JSON.parse(badKey.stdout).error.code, ERROR_CODES.ERR_INVALID_PAYLOAD);
 
+  const badPoint = await runCli(['multi-tap', '--point', '100', '--point', '200,300', '--json']);
+  assert.equal(badPoint.code, 2);
+  assert.equal(JSON.parse(badPoint.stdout).error.code, ERROR_CODES.ERR_INVALID_PAYLOAD);
+
+  const badRotate = await runCli(['rotate', '--x', '540', '--y', '1200', '--angle', '0', '--json']);
+  assert.equal(badRotate.code, 2);
+  assert.equal(JSON.parse(badRotate.stdout).error.code, ERROR_CODES.ERR_INVALID_PAYLOAD);
+
+  const badTypeMode = await runCli(['type', '--text', 'hi', '--mode', 'magic', '--json']);
+  assert.equal(badTypeMode.code, 2);
+  assert.equal(JSON.parse(badTypeMode.stdout).error.code, ERROR_CODES.ERR_INVALID_PAYLOAD);
+
   const unknownCmd = await runCli(['not-a-cmd', '--json']);
   assert.equal(unknownCmd.code, 2);
   assert.equal(JSON.parse(unknownCmd.stdout).error.code, ERROR_CODES.ERR_UNKNOWN_COMMAND);
@@ -91,12 +114,26 @@ test('validates CLI arguments and emits structured --json errors', async () => {
     assert.equal(noDaemon.code, 1);
     assert.equal(JSON.parse(noDaemon.stdout).error.code, ERROR_CODES.ERR_DAEMON_NOT_RUNNING);
 
+    // Negative numbers passed as space-separated flag values parse cleanly and reach daemon check
+    const negDelta = await runCli(['joystick', '--x', '240', '--y', '1800', '--dx', '-120', '--dy', '-40', '--json'], {
+      DROIDPILOT_HOME: emptyHome,
+    });
+    assert.equal(negDelta.code, 1);
+    assert.equal(JSON.parse(negDelta.stdout).error.code, ERROR_CODES.ERR_DAEMON_NOT_RUNNING);
+
+    const negCurve = await runCli(['swipe', '--x1', '500', '--y1', '1400', '--x2', '500', '--y2', '500', '--curve', '-45', '--json'], {
+      DROIDPILOT_HOME: emptyHome,
+    });
+    assert.equal(negCurve.code, 1);
+    assert.equal(JSON.parse(negCurve.stdout).error.code, ERROR_CODES.ERR_DAEMON_NOT_RUNNING);
+
     const missingLocal = await runCli(
       ['files', 'write', '--in', path.join(emptyHome, 'nonexistent.bin'), '--path', 'out.bin', '--json'],
       { DROIDPILOT_HOME: emptyHome },
     );
     assert.equal(missingLocal.code, 2);
     assert.equal(JSON.parse(missingLocal.stdout).error.code, ERROR_CODES.ERR_INVALID_PAYLOAD);
+
     // Value "--json" passed to --text without --json flag must not trigger JSON error mode
     const textValueOnly = await runCli(['type', '--text=--json'], { DROIDPILOT_HOME: emptyHome });
     assert.equal(textValueOnly.code, 1);

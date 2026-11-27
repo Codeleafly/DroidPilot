@@ -1,9 +1,14 @@
 package dev.droidpilot.app.security
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
@@ -11,6 +16,10 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+
+class PausedByUserException(
+    message: String = "Remote control is paused on the Android device.",
+) : IllegalStateException(message)
 
 data class CommandLogEntry(
     val id: String,
@@ -62,6 +71,35 @@ object SafetyGate {
 
     fun setIncludeNonInteractiveNodes(enabled: Boolean) {
         _includeNonInteractiveNodes.value = enabled
+    }
+
+    /**
+     * Waits for [durationMs] unless [pausedFlow] becomes `true`, in which case it returns `false`
+     * immediately without waiting for the remainder of the delay.
+     */
+    suspend fun awaitDelayUnlessPaused(
+        durationMs: Long,
+        pausedFlow: StateFlow<Boolean> = isPaused,
+    ): Boolean {
+        if (pausedFlow.value) return false
+        if (durationMs <= 0L) return true
+        return coroutineScope {
+            val waiter = async {
+                delay(durationMs)
+                true
+            }
+            val watcher = async {
+                pausedFlow.first { it }
+                false
+            }
+            val result = select<Boolean> {
+                waiter.onAwait { it }
+                watcher.onAwait { it }
+            }
+            waiter.cancel()
+            watcher.cancel()
+            result
+        }
     }
 
     fun recordLog(summary: String, ok: Boolean) {
