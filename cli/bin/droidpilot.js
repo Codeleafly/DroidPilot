@@ -101,8 +101,25 @@ async function main() {
   await handler(rest);
 }
 
+function wantsJsonFlag(argv) {
+  const valueFlags = new Set([
+    '--host', '--port', '--public-url', '--out-dir', '--idle-timeout', '--timeout',
+    '--name', '--method', '--duration', '--source', '--x', '--y', '--x1', '--y1',
+    '--x2', '--y2', '--scale', '--spread', '--strokes', '--text', '--key',
+    '--package', '--component', '--url', '--path', '--out', '--in',
+  ]);
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--json') return true;
+    if (valueFlags.has(arg)) {
+      i += 1;
+    }
+  }
+  return false;
+}
+
 main().catch((err) => {
-  const wantJson = process.argv.includes('--json');
+  const wantJson = wantsJsonFlag(process.argv.slice(2));
   const code = err instanceof ProtocolError ? err.code : ERROR_CODES.ERR_INTERNAL;
   const message = err?.message || String(err);
 

@@ -55,6 +55,7 @@ export class PilotWsServer extends EventEmitter {
 
     this.httpServer = null;
     this.activeSession = null;
+    this.sessions = new Set();
     this.pendingCommands = new Map();
     this.heartbeatTimer = null;
     this.lastDeviceStatus = null;
@@ -64,7 +65,14 @@ export class PilotWsServer extends EventEmitter {
     if (this.httpServer) return this.address();
 
     this.httpServer = http.createServer((req, res) => {
-      const pathname = new URL(req.url || '/', 'http://localhost').pathname;
+      let pathname;
+      try {
+        pathname = new URL(req.url || '/', 'http://localhost').pathname;
+      } catch {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'Invalid request URL.' }));
+        return;
+      }
       if (pathname === '/health') {
         const body = JSON.stringify({
           ok: true,
@@ -135,15 +143,24 @@ export class PilotWsServer extends EventEmitter {
 
     this.#failAllPending(ERROR_CODES.ERR_DEVICE_OFFLINE, 'Server shutting down.');
 
-    if (this.activeSession) {
-      this.#closeSession(this.activeSession, 1001, 'Server shutting down');
-      this.activeSession = null;
+    for (const session of Array.from(this.sessions)) {
+      this.#closeSession(session, 1001, 'Server shutting down', { immediateDestroy: true });
     }
+    this.activeSession = null;
 
     if (this.httpServer) {
       const srv = this.httpServer;
       this.httpServer = null;
-      await new Promise((resolve) => srv.close(() => resolve()));
+      await new Promise((resolve) => {
+        const forceTimer = setTimeout(() => resolve(), 500);
+        forceTimer.unref?.();
+        srv.close(() => {
+          clearTimeout(forceTimer);
+          resolve();
+        });
+        srv.closeIdleConnections?.();
+        srv.closeAllConnections?.();
+      });
     }
   }
 
@@ -242,7 +259,13 @@ export class PilotWsServer extends EventEmitter {
   }
 
   #handleUpgrade(req, socket, head) {
-    const url = new URL(req.url || '/', 'http://localhost');
+    let url;
+    try {
+      url = new URL(req.url || '/', 'http://localhost');
+    } catch {
+      socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+      return;
+    }
     if (url.pathname !== '/' && url.pathname !== '/ws') {
       socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
       return;
@@ -293,6 +316,7 @@ export class PilotWsServer extends EventEmitter {
       latencyMs: null,
       closed: false,
     };
+    this.sessions.add(session);
 
     session.authTimer = setTimeout(() => {
       if (!session.authenticated && !session.closed) {
@@ -301,14 +325,28 @@ export class PilotWsServer extends EventEmitter {
     }, this.authTimeoutMs);
     session.authTimer.unref?.();
 
-    socket.write(encodeTextFrame(JSON.stringify(session.challenge)));
+    this.#writeSocket(session, encodeTextFrame(JSON.stringify(session.challenge)));
 
     socket.on('data', (chunk) => this.#onSocketData(session, chunk));
+    socket.on('end', () => {
+      if (!session.socket.destroyed) session.socket.end();
+      this.#cleanupSession(session);
+    });
     socket.on('error', () => this.#cleanupSession(session));
     socket.on('close', () => this.#cleanupSession(session));
 
     if (head && head.length > 0) {
       this.#onSocketData(session, head);
+    }
+  }
+
+  #writeSocket(session, data) {
+    if (session.closed || session.socket.destroyed || !session.socket.writable) return false;
+    try {
+      session.socket.write(data);
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -334,20 +372,30 @@ export class PilotWsServer extends EventEmitter {
 
     switch (frame.type) {
       case 'ping':
-        if (!session.socket.destroyed) {
-          session.socket.write(encodePongFrame(frame.data));
-        }
+        this.#writeSocket(session, encodePongFrame(frame.data));
         return;
-      case 'pong':
-        session.lastPongAt = Date.now();
+      case 'pong': {
+        const now = Date.now();
+        session.lastPongAt = now;
+        if (frame.data?.length === 8) {
+          const sentTs = Number(frame.data.readBigUInt64BE(0));
+          if (Number.isFinite(sentTs) && sentTs <= now) {
+            session.latencyMs = Math.max(0, now - sentTs);
+            session.pingSentAt = null;
+            return;
+          }
+        }
         if (session.pingSentAt !== null) {
-          session.latencyMs = Math.max(0, session.lastPongAt - session.pingSentAt);
+          session.latencyMs = Math.max(0, now - session.pingSentAt);
           session.pingSentAt = null;
         }
         return;
-      case 'close':
-        this.#closeSession(session, frame.code || 1000, frame.reason || '');
+      }
+      case 'close': {
+        const replyCode = frame.code === 1005 ? 1000 : (frame.code || 1000);
+        this.#closeSession(session, replyCode, frame.reason || '');
         return;
+      }
       case 'binary':
         if (!session.authenticated) {
           this.#sendAuthErrorAndClose(session, ERROR_CODES.ERR_AUTH_FAILED, 'Authenticate before sending binary data.', 4001);
@@ -385,7 +433,7 @@ export class PilotWsServer extends EventEmitter {
 
     switch (msg.type) {
       case WS_MESSAGE_TYPES.PING:
-        session.socket.write(encodeTextFrame(JSON.stringify({ type: WS_MESSAGE_TYPES.PONG, ts: Date.now() })));
+        this.#writeSocket(session, encodeTextFrame(JSON.stringify({ type: WS_MESSAGE_TYPES.PONG, ts: Date.now() })));
         break;
       case WS_MESSAGE_TYPES.PONG:
         session.lastPongAt = Date.now();
@@ -437,7 +485,8 @@ export class PilotWsServer extends EventEmitter {
     session.lastPongAt = Date.now();
     this.activeSession = session;
 
-    session.socket.write(
+    this.#writeSocket(
+      session,
       encodeTextFrame(
         JSON.stringify({
           type: WS_MESSAGE_TYPES.AUTH_OK,
@@ -461,7 +510,23 @@ export class PilotWsServer extends EventEmitter {
     const entry = this.pendingCommands.get(metadata.id);
     if (!entry) return;
 
-    const chunkIndex = Number.isInteger(metadata.chunkIndex) ? metadata.chunkIndex : 0;
+    const chunkIndex = metadata.chunkIndex ?? 0;
+    const totalChunks = metadata.totalChunks ?? 1;
+    if (
+      !Number.isInteger(chunkIndex) ||
+      chunkIndex < 0 ||
+      !Number.isInteger(totalChunks) ||
+      totalChunks < 1 ||
+      totalChunks > 100_000 ||
+      chunkIndex >= totalChunks
+    ) {
+      this.emit(
+        'protocol_error',
+        new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `Invalid binary chunk indices: ${chunkIndex}/${totalChunks}`),
+      );
+      return;
+    }
+
     entry.chunks.set(chunkIndex, payload);
     entry.binaryMeta = metadata;
     this.#tryCompletePending(metadata.id);
@@ -482,8 +547,23 @@ export class PilotWsServer extends EventEmitter {
     const expectsBinary = Boolean(res.ok && res.data?.hasBinary);
     const expectedChunks = expectsBinary ? (res.data?.totalChunks ?? entry.binaryMeta?.totalChunks ?? 1) : 0;
 
-    if (entry.chunks.size < expectedChunks) {
+    if (expectsBinary && (!Number.isInteger(expectedChunks) || expectedChunks < 1 || expectedChunks > 100_000)) {
+      clearTimeout(entry.timer);
+      this.pendingCommands.delete(id);
+      entry.resolve({
+        ok: false,
+        error: {
+          code: ERROR_CODES.ERR_INVALID_PAYLOAD,
+          message: `Invalid totalChunks (${expectedChunks}) for command ${entry.command}.`,
+        },
+      });
       return;
+    }
+
+    if (expectsBinary) {
+      for (let i = 0; i < expectedChunks; i++) {
+        if (!entry.chunks.has(i)) return;
+      }
     }
 
     clearTimeout(entry.timer);
@@ -500,18 +580,7 @@ export class PilotWsServer extends EventEmitter {
 
     const ordered = [];
     for (let i = 0; i < expectedChunks; i++) {
-      const part = entry.chunks.get(i);
-      if (!part) {
-        entry.resolve({
-          ok: false,
-          error: {
-            code: ERROR_CODES.ERR_INTERNAL,
-            message: `Missing binary chunk ${i} of ${expectedChunks} for command ${entry.command}.`,
-          },
-        });
-        return;
-      }
-      ordered.push(part);
+      ordered.push(entry.chunks.get(i));
     }
 
     const binary = ordered.length === 1 ? ordered[0] : Buffer.concat(ordered);
@@ -552,28 +621,30 @@ export class PilotWsServer extends EventEmitter {
     session.pingSentAt = now;
     const payload = Buffer.allocUnsafe(8);
     payload.writeBigUInt64BE(BigInt(now), 0);
-    if (!session.socket.destroyed) {
-      session.socket.write(encodePingFrame(payload));
-    }
+    this.#writeSocket(session, encodePingFrame(payload));
   }
 
   #sendAuthErrorAndClose(session, code, message, wsCode) {
-    if (!session.socket.destroyed) {
-      session.socket.write(
-        encodeTextFrame(
-          JSON.stringify({
-            type: WS_MESSAGE_TYPES.AUTH_ERROR,
-            code,
-            message,
-          }),
-        ),
-      );
-    }
+    this.#writeSocket(
+      session,
+      encodeTextFrame(
+        JSON.stringify({
+          type: WS_MESSAGE_TYPES.AUTH_ERROR,
+          code,
+          message,
+        }),
+      ),
+    );
     this.#closeSession(session, wsCode, message);
   }
 
-  #closeSession(session, code, reason) {
-    if (session.closed) return;
+  #closeSession(session, code, reason, { immediateDestroy = false } = {}) {
+    if (session.closed) {
+      if (immediateDestroy && !session.socket.destroyed) {
+        session.socket.destroy();
+      }
+      return;
+    }
     session.closed = true;
     if (session.authTimer) {
       clearTimeout(session.authTimer);
@@ -586,15 +657,20 @@ export class PilotWsServer extends EventEmitter {
         // Ignore write-after-close
       }
       session.socket.end();
-      setTimeout(() => {
-        if (!session.socket.destroyed) session.socket.destroy();
-      }, 200).unref?.();
+      if (immediateDestroy) {
+        session.socket.destroy();
+      } else {
+        setTimeout(() => {
+          if (!session.socket.destroyed) session.socket.destroy();
+        }, 200).unref?.();
+      }
     }
     this.#cleanupSession(session);
   }
 
   #cleanupSession(session) {
     session.closed = true;
+    this.sessions.delete(session);
     if (session.authTimer) {
       clearTimeout(session.authTimer);
       session.authTimer = null;

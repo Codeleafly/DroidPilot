@@ -85,3 +85,42 @@ test('rejects frames with non-zero RSV bits and oversized payloads', () => {
   const big = encodeBinaryFrame(Buffer.alloc(60), { masked: false });
   assert.throws(() => parser2.push(big), (err) => err instanceof WsFrameError && err.closeCode === 1009);
 });
+
+test('handles multi-byte UTF-8 split across fragmented frames and rejects invalid UTF-8 with 1007', () => {
+  const emojiBytes = Buffer.from('hi 🚀!', 'utf8');
+  // Split right inside the 4-byte 🚀 UTF-8 sequence
+  const part1 = encodeFrame({ opcode: OPCODES.TEXT, payload: emojiBytes.subarray(0, 5), fin: false, masked: true });
+  const part2 = encodeFrame({ opcode: OPCODES.CONTINUATION, payload: emojiBytes.subarray(5), fin: true, masked: true });
+
+  const parser = new FrameParser({ requireMasked: true });
+  assert.deepEqual(parser.push(Buffer.concat([part1, part2])), [{ type: 'text', data: 'hi 🚀!' }]);
+
+  const badUtf8 = encodeFrame({ opcode: OPCODES.TEXT, payload: Buffer.from([0xff, 0xfe]), fin: true, masked: true });
+  assert.throws(() => parser.push(badUtf8), (err) => err instanceof WsFrameError && err.closeCode === 1007);
+
+  const badCloseUtf8 = encodeFrame({
+    opcode: OPCODES.CLOSE,
+    payload: Buffer.concat([Buffer.from([0x03, 0xe8]), Buffer.from([0xc3, 0x28])]),
+    fin: true,
+    masked: true,
+  });
+  assert.throws(() => parser.push(badCloseUtf8), (err) => err instanceof WsFrameError && err.closeCode === 1007);
+});
+
+test('validates close codes and truncates long close reasons cleanly', () => {
+  const parser = new FrameParser({ requireMasked: false });
+  const badCodeFrame = encodeFrame({
+    opcode: OPCODES.CLOSE,
+    payload: Buffer.from([0x03, 0xed]), // 1005 forbidden on wire
+    fin: true,
+    masked: false,
+  });
+  assert.throws(() => parser.push(badCodeFrame), (err) => err instanceof WsFrameError && err.closeCode === 1002);
+
+  const longReason = '🚀'.repeat(40); // 160 bytes UTF-8
+  const encoded = encodeCloseFrame(1005, longReason, { masked: false });
+  const parsed = parser.push(encoded);
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].code, 1000);
+  assert.ok(Buffer.byteLength(parsed[0].reason, 'utf8') <= 123);
+});

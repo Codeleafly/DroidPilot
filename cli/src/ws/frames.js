@@ -10,6 +10,34 @@ export const OPCODES = Object.freeze({
   PONG: 0xa,
 });
 
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
+
+function decodeUtf8Strict(buffer, contextLabel = 'text frame') {
+  try {
+    return utf8Decoder.decode(buffer);
+  } catch {
+    throw new WsFrameError(1007, `Invalid UTF-8 in ${contextLabel}.`);
+  }
+}
+
+function isValidWireCloseCode(code) {
+  if (code < 1000 || code >= 5000) return false;
+  if (code === 1004 || code === 1005 || code === 1006 || code === 1015) return false;
+  return true;
+}
+
+function truncateUtf8Bytes(text, maxBytes) {
+  let out = '';
+  let byteCount = 0;
+  for (const ch of String(text ?? '')) {
+    const chBytes = Buffer.byteLength(ch, 'utf8');
+    if (byteCount + chBytes > maxBytes) break;
+    out += ch;
+    byteCount += chBytes;
+  }
+  return Buffer.from(out, 'utf8');
+}
+
 function isControlOpcode(opcode) {
   return opcode >= 0x8;
 }
@@ -32,8 +60,15 @@ export function encodeFrame({
   masked = false,
   maskKey = null,
 }) {
-  const body = Buffer.isBuffer(payload) ? payload : Buffer.from(payload, 'utf8');
+  const body = Buffer.isBuffer(payload)
+    ? payload
+    : typeof payload === 'string'
+      ? Buffer.from(payload, 'utf8')
+      : Buffer.from(payload);
   const len = body.length;
+  if (isControlOpcode(opcode) && len > 125) {
+    throw new RangeError(`WebSocket control frame payload exceeds 125 bytes (${len}).`);
+  }
   let headerLen = 2;
 
   if (len >= 126 && len <= 65_535) {
@@ -94,9 +129,10 @@ export function encodePongFrame(payload = Buffer.alloc(0), opts = {}) {
 }
 
 export function encodeCloseFrame(code = 1000, reason = '', opts = {}) {
-  const reasonBuf = Buffer.from(reason, 'utf8');
+  const safeCode = isValidWireCloseCode(code) ? code : 1000;
+  const reasonBuf = truncateUtf8Bytes(reason, 123);
   const payload = Buffer.allocUnsafe(2 + reasonBuf.length);
-  payload.writeUInt16BE(code, 0);
+  payload.writeUInt16BE(safeCode, 0);
   reasonBuf.copy(payload, 2);
   return encodeFrame({ ...opts, opcode: OPCODES.CLOSE, payload });
 }
@@ -194,8 +230,14 @@ export class FrameParser {
       payload = Buffer.from(payload);
     }
 
-    this.buffer = this.buffer.subarray(totalLen);
+    this.buffer = totalLen === this.buffer.length ? Buffer.alloc(0) : Buffer.from(this.buffer.subarray(totalLen));
     return { fin, opcode, payload };
+  }
+
+  #resetFragments() {
+    this.fragmentOpcode = null;
+    this.fragmentChunks = [];
+    this.fragmentBytes = 0;
   }
 
   #handleFrame({ fin, opcode, payload }) {
@@ -212,13 +254,17 @@ export class FrameParser {
         }
         if (payload.length >= 2) {
           code = payload.readUInt16BE(0);
-          reason = payload.subarray(2).toString('utf8');
+          if (!isValidWireCloseCode(code)) {
+            throw new WsFrameError(1002, `Invalid WebSocket close code: ${code}`);
+          }
+          reason = decodeUtf8Strict(payload.subarray(2), 'close frame reason');
         }
         return { type: 'close', code, reason };
       }
       case OPCODES.TEXT:
       case OPCODES.BINARY: {
         if (this.fragmentOpcode !== null) {
+          this.#resetFragments();
           throw new WsFrameError(1002, 'Unexpected new data frame before fragmented message completed.');
         }
         if (fin) {
@@ -235,9 +281,7 @@ export class FrameParser {
         }
         this.fragmentBytes += payload.length;
         if (this.fragmentBytes > this.maxPayloadBytes) {
-          this.fragmentOpcode = null;
-          this.fragmentChunks = [];
-          this.fragmentBytes = 0;
+          this.#resetFragments();
           throw new WsFrameError(1009, 'Fragmented payload exceeds maximum allowed size.');
         }
         this.fragmentChunks.push(payload);
@@ -245,9 +289,7 @@ export class FrameParser {
 
         const fullOpcode = this.fragmentOpcode;
         const fullPayload = Buffer.concat(this.fragmentChunks, this.fragmentBytes);
-        this.fragmentOpcode = null;
-        this.fragmentChunks = [];
-        this.fragmentBytes = 0;
+        this.#resetFragments();
         return this.#finalizeData(fullOpcode, fullPayload);
       }
       default:
@@ -257,7 +299,7 @@ export class FrameParser {
 
   #finalizeData(opcode, payload) {
     if (opcode === OPCODES.TEXT) {
-      return { type: 'text', data: payload.toString('utf8') };
+      return { type: 'text', data: decodeUtf8Strict(payload, 'text frame') };
     }
     return { type: 'binary', data: payload };
   }

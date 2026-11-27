@@ -4,6 +4,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { getDaemonStatePath, getIpcSocketPath, getStateDir } from '../config.js';
 import { ERROR_CODES, ProtocolError, validateIpcRequest } from '../protocol/schema.js';
+import { connectIpcSocket, isPidAlive, readDaemonState } from './client.js';
 import { attachJsonLineReader, writeJsonLine } from './framing.js';
 
 function verifyTokenConstantTime(expected, provided) {
@@ -35,14 +36,33 @@ export class IpcServer {
     this.onActivity = onActivity;
     this.startedAt = new Date().toISOString();
     this.netServer = null;
+    this.clients = new Set();
   }
 
   async start() {
     await fs.mkdir(this.stateDir, { recursive: true, mode: 0o700 });
     await fs.mkdir(path.dirname(this.socketPath), { recursive: true });
 
-    // Remove stale Unix socket if previous process crashed
+    const existing = await readDaemonState(this.stateDir).catch(() => null);
+    if (existing && isPidAlive(existing.pid)) {
+      let aliveSocket = null;
+      try {
+        aliveSocket = await connectIpcSocket(existing);
+      } catch {
+        aliveSocket = null;
+      }
+      if (aliveSocket) {
+        aliveSocket.destroy();
+        throw new ProtocolError(
+          ERROR_CODES.ERR_INTERNAL,
+          `DroidPilot daemon is already running (PID ${existing.pid}). Run "droidpilot stop" first.`,
+        );
+      }
+    }
+
+    // Remove stale Unix socket and state file if previous process crashed
     await fs.rm(this.socketPath, { force: true }).catch(() => {});
+    await fs.rm(this.stateFile, { force: true }).catch(() => {});
 
     this.netServer = net.createServer((socket) => this.#handleClient(socket));
 
@@ -51,6 +71,8 @@ export class IpcServer {
       await fs.chmod(this.socketPath, 0o600).catch(() => {});
     } catch {
       // Fallback to ephemeral localhost TCP if Unix socket creation is blocked by OS/FS
+      this.netServer.close();
+      this.netServer = net.createServer((socket) => this.#handleClient(socket));
       this.socketPath = null;
       await this.#listen({ host: '127.0.0.1', port: 0 });
       this.ipcTcpPort = this.netServer.address().port;
@@ -88,7 +110,22 @@ export class IpcServer {
     if (this.netServer) {
       const srv = this.netServer;
       this.netServer = null;
-      await new Promise((resolve) => srv.close(() => resolve()));
+      for (const sock of Array.from(this.clients)) {
+        if (!sock.destroyed) sock.end();
+      }
+      await new Promise((resolve) => {
+        const forceTimer = setTimeout(() => {
+          for (const sock of Array.from(this.clients)) {
+            if (!sock.destroyed) sock.destroy();
+          }
+          resolve();
+        }, 300);
+        forceTimer.unref?.();
+        srv.close(() => {
+          clearTimeout(forceTimer);
+          resolve();
+        });
+      });
     }
     if (this.socketPath) {
       await fs.rm(this.socketPath, { force: true }).catch(() => {});
@@ -117,6 +154,9 @@ export class IpcServer {
   }
 
   #handleClient(socket) {
+    this.clients.add(socket);
+    socket.once('close', () => this.clients.delete(socket));
+
     attachJsonLineReader(
       socket,
       async (req) => {
@@ -163,7 +203,7 @@ export class IpcServer {
             return;
           }
 
-          const binaryPayload = req.binaryBase64 ? Buffer.from(req.binaryBase64, 'base64') : null;
+          const binaryPayload = typeof req.binaryBase64 === 'string' ? Buffer.from(req.binaryBase64, 'base64') : null;
           const result = await this.wsServer.sendCommand(req.action, req.params ?? {}, {
             timeoutMs: req.timeoutMs,
             binaryPayload,
@@ -176,7 +216,7 @@ export class IpcServer {
             ok: result.ok,
             data: result.data ?? null,
             error: result.error ?? null,
-            binaryBase64: result.binary ? result.binary.toString('base64') : undefined,
+            binaryBase64: Buffer.isBuffer(result.binary) ? result.binary.toString('base64') : undefined,
             binaryMeta: result.binaryMeta ?? undefined,
           });
         } catch (err) {

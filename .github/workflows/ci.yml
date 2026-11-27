@@ -57,9 +57,9 @@ jobs:
             exit 1
           fi
 
-      - name: Run Android Lint, Unit Tests (github & play), and Debug APK build
+      - name: Run Android Lint, Unit Tests, and Debug Builds (github & play)
         working-directory: android
-        run: gradle :app:lintGithubDebug :app:testGithubDebugUnitTest :app:testPlayDebugUnitTest :app:assembleGithubDebug --no-daemon
+        run: gradle :app:lintGithubDebug :app:lintPlayDebug :app:testGithubDebugUnitTest :app:testPlayDebugUnitTest :app:assembleGithubDebug :app:assemblePlayDebug --no-daemon
 
       - name: Upload github debug APK
         uses: actions/upload-artifact@v4

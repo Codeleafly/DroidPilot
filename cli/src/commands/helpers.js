@@ -32,7 +32,7 @@ export function parseIntOpt(value, name, { min = -Infinity, max = Infinity, requ
     throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `Flag --${name} must be an integer, got "${value}".`);
   }
   const num = Number.parseInt(value, 10);
-  if (num < min || num > max) {
+  if (!Number.isSafeInteger(num) || num < min || num > max) {
     throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `Flag --${name} must be between ${min} and ${max}.`);
   }
   return num;
@@ -72,9 +72,14 @@ export function formatTimestampSlug(date = new Date()) {
 }
 
 export function sanitizeBaseName(name) {
-  return String(name)
+  const cleaned = String(name)
     .replace(/\.(png|json|wav)$/i, '')
-    .replace(/[^a-zA-Z0-9._-]/g, '_');
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .replace(/^\.+/, '');
+  if (!cleaned) {
+    throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `Invalid output --name "${name}".`);
+  }
+  return cleaned;
 }
 
 export function buildSmartConnectUrl({ host, port, publicUrl, pairingCode }) {
@@ -84,7 +89,8 @@ export function buildSmartConnectUrl({ host, port, publicUrl, pairingCode }) {
     u.searchParams.set('code', pairingCode);
     return u.toString();
   }
-  const connectHost = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host;
+  const rawHost = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host;
+  const connectHost = rawHost.includes(':') && !rawHost.startsWith('[') ? `[${rawHost}]` : rawHost;
   base = new URL(`ws://${connectHost}:${port}`);
   base.searchParams.set('code', pairingCode);
   return base.toString();

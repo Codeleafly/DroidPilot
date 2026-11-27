@@ -92,7 +92,7 @@ export async function runScreenshotCommand(args) {
   const outDir = resolveOutDir(values['out-dir'], DEFAULT_SCREENSHOT_DIR);
   await fs.mkdir(outDir, { recursive: true });
 
-  const baseName = values.name ? sanitizeBaseName(values.name) : `shot_${formatTimestampSlug()}`;
+  const baseName = values.name !== undefined ? sanitizeBaseName(values.name) : `shot_${formatTimestampSlug()}`;
   const pngName = `${baseName}.png`;
   const jsonName = `${baseName}.json`;
   const pngPath = path.join(outDir, pngName);
@@ -163,7 +163,7 @@ export async function runUiTreeCommand(args) {
   if (!values.stdout || values['out-dir']) {
     const outDir = resolveOutDir(values['out-dir'], DEFAULT_SCREENSHOT_DIR);
     await fs.mkdir(outDir, { recursive: true });
-    const baseName = values.name ? sanitizeBaseName(values.name) : `ui_${formatTimestampSlug()}`;
+    const baseName = values.name !== undefined ? sanitizeBaseName(values.name) : `ui_${formatTimestampSlug()}`;
     uiJsonPath = path.join(outDir, `${baseName}.json`);
     await fs.writeFile(uiJsonPath, `${JSON.stringify(uiPayload, null, 2)}\n`, 'utf8');
   }
@@ -220,7 +220,7 @@ export async function runAudioCommand(args) {
   const outDir = resolveOutDir(values['out-dir'], DEFAULT_AUDIO_DIR);
   await fs.mkdir(outDir, { recursive: true });
 
-  const baseName = values.name ? sanitizeBaseName(values.name) : `audio_${formatTimestampSlug()}`;
+  const baseName = values.name !== undefined ? sanitizeBaseName(values.name) : `audio_${formatTimestampSlug()}`;
   const wavPath = path.join(outDir, `${baseName}.wav`);
   await fs.writeFile(wavPath, res.binary);
 

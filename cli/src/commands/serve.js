@@ -86,7 +86,12 @@ export async function startDaemonInstance({
     onStopRequested: () => stopFn?.('ipc_stop'),
   });
 
-  await ipcServer.start();
+  try {
+    await ipcServer.start();
+  } catch (err) {
+    await wsServer.close().catch(() => {});
+    throw err;
+  }
 
   const syncState = () => {
     ipcServer.writeStateFile().catch(() => {});
@@ -138,12 +143,20 @@ async function spawnDetachedDaemon(rawArgs, { stateDir, json }) {
     stdio: ['ignore', logFd, logFd],
     env: { ...process.env, DROIDPILOT_DAEMON_CHILD: '1' },
   });
+  let earlyExit = null;
+  const onEarlyExit = (code, signal) => {
+    earlyExit = { code, signal };
+  };
+  child.once('exit', onEarlyExit);
   child.unref();
   fsSync.closeSync(logFd);
 
   const deadline = Date.now() + 5000;
   let state = null;
   while (Date.now() < deadline) {
+    if (earlyExit) {
+      break;
+    }
     const candidate = await readDaemonState(stateDir).catch(() => null);
     if (candidate && candidate.pid === child.pid) {
       state = candidate;
@@ -151,11 +164,16 @@ async function spawnDetachedDaemon(rawArgs, { stateDir, json }) {
     }
     await new Promise((r) => setTimeout(r, 80));
   }
+  child.off('exit', onEarlyExit);
 
   if (!state) {
+    const logTail = await fs.readFile(logPath, 'utf8').then((txt) => txt.trim().split('\n').slice(-5).join(' | ')).catch(() => '');
+    const detail = earlyExit
+      ? `Daemon exited prematurely (code=${earlyExit.code}, signal=${earlyExit.signal}).`
+      : 'Daemon failed to become ready within 5s.';
     throw new ProtocolError(
       ERROR_CODES.ERR_INTERNAL,
-      `Daemon failed to become ready within 5s. Check log at ${logPath}`,
+      `${detail}${logTail ? ` Log: ${logTail}` : ''} Check ${logPath}`,
     );
   }
 

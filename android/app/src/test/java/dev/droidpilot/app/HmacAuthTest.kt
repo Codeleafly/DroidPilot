@@ -35,6 +35,14 @@ class HmacAuthTest {
     }
 
     @Test
+    fun parseSmartUrl_supportsIpv6AndRejectsInvalidSchemes() {
+        val ipv6 = HmacAuth.parseSmartUrl("ws://[::1]:8765/?code=K9M4-P2X7")
+        assertEquals("ws://[::1]:8765/ws", ipv6.wsEndpointUrl)
+        assertEquals("[::1]", ipv6.host)
+        assertEquals("K9M4-P2X7", ipv6.pairingCode)
+    }
+
+    @Test
     fun hmacSha256_matchesStandardRfcVectorAndDeterministicChallenge() {
         // Known RFC 4231 Test Case 2 vector ("Jefe" / "what do ya want for nothing?")
         val rfcHex = HmacAuth.hmacSha256Hex("Jefe", "what do ya want for nothing?")

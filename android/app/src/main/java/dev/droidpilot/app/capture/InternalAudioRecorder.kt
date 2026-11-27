@@ -12,6 +12,9 @@ import android.media.MediaRecorder
 import android.os.Build
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
@@ -81,7 +84,7 @@ object InternalAudioRecorder {
     ): AudioCaptureResult = withContext(Dispatchers.IO) {
         val clampedDuration = durationSec.coerceIn(1, 60)
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            throw SecurityException("RECORD_AUDIO permission is required for audio recording.")
+            throw AudioBlockedException("RECORD_AUDIO permission is required for audio recording.")
         }
 
         val minBuf = AudioRecord.getMinBufferSize(
@@ -109,19 +112,30 @@ object InternalAudioRecorder {
                 .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
                 .build()
 
-            AudioRecord.Builder()
-                .setAudioFormat(format)
-                .setBufferSizeInBytes(minBuf * 2)
-                .setAudioPlaybackCaptureConfig(config)
-                .build()
+            try {
+                AudioRecord.Builder()
+                    .setAudioFormat(format)
+                    .setBufferSizeInBytes(minBuf * 2)
+                    .setAudioPlaybackCaptureConfig(config)
+                    .build()
+            } catch (se: SecurityException) {
+                ScreenCaptureManager.releaseProjection()
+                throw MediaProjectionRequiredException("MediaProjection expired or audio capture denied; please re-grant Screen Capture.")
+            } catch (t: Throwable) {
+                throw AudioBlockedException("Unable to start AudioPlaybackCapture: ${t.message}")
+            }
         } else {
-            AudioRecord(
-                MediaRecorder.AudioSource.MIC,
-                SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                minBuf * 2,
-            )
+            try {
+                AudioRecord(
+                    MediaRecorder.AudioSource.MIC,
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf * 2,
+                )
+            } catch (t: Throwable) {
+                throw AudioBlockedException("Unable to initialize microphone AudioRecord: ${t.message}")
+            }
         }
 
         if (record.state != AudioRecord.STATE_INITIALIZED) {
@@ -136,12 +150,18 @@ object InternalAudioRecorder {
         try {
             record.startRecording()
             val deadlineNs = System.nanoTime() + clampedDuration * 1_000_000_000L + 500_000_000L
-            while (pcmStream.size() < targetPcmBytes && System.nanoTime() < deadlineNs) {
+            while (
+                currentCoroutineContext().isActive &&
+                pcmStream.size() < targetPcmBytes &&
+                System.nanoTime() < deadlineNs
+            ) {
                 val toRead = minOf(chunk.size, targetPcmBytes - pcmStream.size())
                 val read = record.read(chunk, 0, toRead)
                 if (read > 0) {
                     pcmStream.write(chunk, 0, read)
-                } else if (read < 0) {
+                } else if (read == 0) {
+                    delay(5)
+                } else {
                     break
                 }
             }

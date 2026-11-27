@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { DEFAULT_FILES_DIR, resolveOutDir } from '../config.js';
+import { DEFAULT_FILES_DIR, MAX_WS_PAYLOAD_BYTES, resolveOutDir } from '../config.js';
 import { ERROR_CODES, ProtocolError } from '../protocol/schema.js';
 import {
   dispatchDeviceCommand,
@@ -75,8 +75,22 @@ export async function runFilesCommand(args) {
         destPath = path.resolve(process.cwd(), values.out);
       } else {
         const outDir = resolveOutDir(values['out-dir'], DEFAULT_FILES_DIR);
-        const remoteBase = path.posix.basename(values.path) || 'downloaded_file';
-        destPath = path.join(outDir, remoteBase);
+        const normalizedRemote = values.path.replace(/\\/g, '/').replace(/\/+$/, '');
+        const remoteBase = path.posix.basename(normalizedRemote);
+        if (!remoteBase || remoteBase === '.' || remoteBase === '..') {
+          throw new ProtocolError(
+            ERROR_CODES.ERR_INVALID_PAYLOAD,
+            `Unsafe remote filename "${values.path}"; pass --out <local_path> explicitly.`,
+          );
+        }
+        destPath = path.resolve(outDir, remoteBase);
+        const rel = path.relative(outDir, destPath);
+        if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+          throw new ProtocolError(
+            ERROR_CODES.ERR_INVALID_PAYLOAD,
+            `Destination path "${destPath}" escapes --out-dir "${outDir}".`,
+          );
+        }
       }
 
       await fs.mkdir(path.dirname(destPath), { recursive: true });
@@ -104,7 +118,21 @@ export async function runFilesCommand(args) {
       }
 
       const localPath = path.resolve(process.cwd(), values.in);
-      const bytes = await fs.readFile(localPath);
+      let bytes;
+      try {
+        bytes = await fs.readFile(localPath);
+      } catch (err) {
+        throw new ProtocolError(
+          ERROR_CODES.ERR_INVALID_PAYLOAD,
+          `Cannot read local file "${localPath}": ${err.message}`,
+        );
+      }
+      if (bytes.length > MAX_WS_PAYLOAD_BYTES) {
+        throw new ProtocolError(
+          ERROR_CODES.ERR_INVALID_PAYLOAD,
+          `File "${localPath}" (${bytes.length} bytes) exceeds max WebSocket payload (${MAX_WS_PAYLOAD_BYTES} bytes).`,
+        );
+      }
       const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
 
       const res = await dispatchDeviceCommand({
