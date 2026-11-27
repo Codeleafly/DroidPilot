@@ -20,8 +20,10 @@ jobs:
 
       - name: Verify CLI
         run: |
+          node -e 'const pkg = JSON.parse(require("fs").readFileSync("cli/package.json", "utf8")); if (Object.keys(pkg.dependencies || {}).length !== 0) process.exit(1);'
           find cli -name "*.js" -print0 | xargs -0 -n1 node --check
           find cli/test -name "*.test.js" -print0 | xargs -0 node --test
+          node cli/bin/droidpilot.js --help && node cli/bin/droidpilot.js --version
 
       - uses: actions/setup-java@v4
         with:
@@ -31,6 +33,13 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.10.2"
+
+      - name: Verify play flavor omits MANAGE_EXTERNAL_STORAGE
+        run: |
+          if grep -q "MANAGE_EXTERNAL_STORAGE" android/app/src/play/AndroidManifest.xml; then
+            echo "play flavor must NOT declare MANAGE_EXTERNAL_STORAGE"
+            exit 1
+          fi
 
       - name: Lint and test Android
         working-directory: android
@@ -76,7 +85,7 @@ jobs:
           cp android/app/build/outputs/apk/github/release/*.apk dist/
           cp android/app/build/outputs/bundle/playRelease/*.aab dist/
           tar -czf "dist/droidpilot-cli-${{ github.ref_name }}.tar.gz" -C cli .
-          (cd dist && sha256sum * > SHA256SUMS.txt)
+          (cd dist && sha256sum *.apk *.aab *.tar.gz > SHA256SUMS.txt)
           ls -la dist
 
       - name: Publish GitHub Release

@@ -49,6 +49,21 @@ test('prints --help and --version cleanly including gaming commands', async () =
   assert.equal(joyHelp.code, 0);
   assert.match(joyHelp.stdout, /--hold-ms/);
   assert.match(joyHelp.stdout, /--buttons/);
+
+  for (const subcmd of [
+    'serve', 'status', 'stop', 'ui-tree', 'audio', 'tap', 'long-press', 'swipe',
+    'pinch', 'gesture', 'multi-tap', 'two-finger-swipe', 'rotate', 'combo',
+    'rapid-tap', 'type', 'key', 'launch', 'open-url', 'clipboard', 'device-info', 'files',
+  ]) {
+    const res = await runCli([subcmd, '--help']);
+    assert.equal(res.code, 0, `Expected --help to exit 0 for ${subcmd}`);
+    assert.match(res.stdout, /Usage:/);
+  }
+  for (const filesSub of ['ls', 'read', 'write', 'mkdir']) {
+    const res = await runCli(['files', filesSub, '--help']);
+    assert.equal(res.code, 0, `Expected files ${filesSub} --help to exit 0`);
+    assert.match(res.stdout, /Usage:/);
+  }
 });
 
 test('buildSmartConnectUrl formats localhost, 0.0.0.0, and wss:// public-url correctly', () => {

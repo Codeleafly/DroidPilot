@@ -24,7 +24,7 @@ Android Phone (APK) ◄──(ws:// or wss://)──► droidc serve (RFC 6455 W
 
 ### 1. Install or Link the CLI (Node.js >= 20)
 
-From the repository root (works on Termux, Linux, macOS, and VPS hosts):
+From a cloned repository (or an extracted `droidpilot-cli-v*.tar.gz` release archive; works on Termux, Linux, macOS, and VPS hosts):
 
 ```bash
 cd cli
@@ -125,12 +125,12 @@ All action commands support `--json` for structured machine output and `--timeou
 - `droidc audio [--duration <1..60>] [--source internal|mic] [--out-dir ./audio_droidC] [--name <prefix>] [--json]`
 
 ### Touch, Gaming & Input
-- `droidc tap --x <int> --y <int> [--duration <ms>] [--human] [--jitter <px>] [--json]`
+- `droidc tap --x <int> --y <int> [--duration 50] [--human] [--jitter <px>] [--json]`
 - `droidc long-press --x <int> --y <int> [--duration 600] [--human] [--jitter <px>] [--json]`
 - `droidc swipe --x1 <int> --y1 <int> --x2 <int> --y2 <int> [--duration 300] [--human] [--curve <int>] [--jitter <px>] [--json]`
 - `droidc pinch --x <int> --y <int> --scale <float> [--spread 250] [--duration 350] [--json]`
 - `droidc gesture (--strokes '<json>' | --segments '<json>') [--smooth] [--json]` (supports `smooth`, `willContinue`, and `continuesFrom` chaining on API 26+)
-- `droidc multi-tap (--points '[[x1,y1],[x2,y2],...]' | --point x,y --point x,y) [--duration 50] [--stagger-ms 0] [--human] [--jitter <px>] [--json]`
+- `droidc multi-tap (--points '[[x1,y1],[x2,y2],...]' | --point x,y --point x,y ...) [--duration 50] [--stagger-ms 0] [--human] [--jitter <px>] [--json]`
 - `droidc joystick --x <int> --y <int> (--angle <deg> --distance <px> | --dx <int> --dy <int> | --waypoints '[[x,y],...]') [--move-ms 120] [--hold-ms 500] [--buttons '[{"x":900,"y":1800,"atMs":150,"durationMs":60}]'] [--human] [--jitter <px>] [--json]` (`--angle`: `0`=right, `90`=up, `180`=left, `270`=down)
 - `droidc two-finger-swipe --x1 <int> --y1 <int> --x2 <int> --y2 <int> [--spacing 140] [--duration 350] [--human] [--jitter <px>] [--json]`
 - `droidc rotate --x <int> --y <int> --angle <deg> [--radius 200] [--start-angle 0] [--duration 400] [--human] [--json]`
@@ -207,6 +207,8 @@ When sideloading the APK on Android 13 or newer, the OS disables Accessibility s
 | :--- | :--- | :--- | :--- |
 | **`github`** | `.apk` | `MANAGE_EXTERNAL_STORAGE` (All Files `/sdcard/`) | `android/app/src/github/` |
 | **`play`** | `.aab` | **None** — Scoped Storage / SAF (`ACTION_OPEN_DOCUMENT_TREE`) | `android/app/src/play/` |
+
+Prebuilt release artifacts (`app-github-release.apk`, `app-play-release.aab`, `droidpilot-cli-v*.tar.gz`, and `SHA256SUMS.txt`) are published on GitHub Releases for every `v*` tag.
 
 ---
 

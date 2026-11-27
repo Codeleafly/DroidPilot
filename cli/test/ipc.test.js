@@ -311,6 +311,18 @@ test('E2E daemon + HMAC auth + reconnect + CLI screenshot into ./screenshots_dro
   assert.equal(savedUi.activePackage, 'com.android.settings');
   assert.deepEqual(savedUi.elements[0].center, { x: 550, y: 465 });
 
+  // ui-tree without --include-all omits includeAll so device safety toggle applies; --include-all forces true; --stdout skips file write
+  const uiDefaultRun = await runCli(['ui-tree', '--stdout', '--json']);
+  const uiDefaultJson = JSON.parse(uiDefaultRun.stdout);
+  assert.equal(uiDefaultJson.ok, true);
+  assert.equal(uiDefaultJson.ui_json_path, null);
+
+  const uiAllRun = await runCli(['ui-tree', '--include-all', '--name', 'custom_ui', '--json']);
+  const uiAllJson = JSON.parse(uiAllRun.stdout);
+  assert.equal(uiAllJson.ok, true);
+  assert.ok(uiAllJson.ui_json_path.endsWith(path.join('screenshots_droidC', 'custom_ui.json')));
+  await fs.access(uiAllJson.ui_json_path);
+
   // 6. Run tap, pinch, gaming & advanced input commands, audio, files write/read, status
   const tapRun = await runCli(['tap', '--x', '550', '--y', '465', '--human', '--jitter', '4', '--json']);
   assert.equal(JSON.parse(tapRun.stdout).ok, true);
@@ -373,6 +385,27 @@ test('E2E daemon + HMAC auth + reconnect + CLI screenshot into ./screenshots_dro
 
   const keyRun = await runCli(['key', '--key', 'LOCK_SCREEN', '--json']);
   assert.equal(JSON.parse(keyRun.stdout).ok, true);
+
+  const launchRun = await runCli(['launch', '--package', 'com.android.settings', '--json']);
+  assert.equal(JSON.parse(launchRun.stdout).ok, true);
+
+  const openUrlRun = await runCli(['open-url', '--url', 'https://example.com', '--json']);
+  assert.equal(JSON.parse(openUrlRun.stdout).ok, true);
+
+  const clipSetRun = await runCli(['clipboard', 'set', '--text', 'copied', '--json']);
+  assert.equal(JSON.parse(clipSetRun.stdout).ok, true);
+
+  const clipGetRun = await runCli(['clipboard', 'get', '--json']);
+  assert.equal(JSON.parse(clipGetRun.stdout).ok, true);
+
+  const devInfoRun = await runCli(['device-info', '--json']);
+  assert.equal(JSON.parse(devInfoRun.stdout).ok, true);
+
+  const filesLsRun = await runCli(['files', 'ls', '--json']);
+  assert.equal(JSON.parse(filesLsRun.stdout).ok, true);
+
+  const filesMkdirRun = await runCli(['files', 'mkdir', '--path', 'Docs/Sub', '--json']);
+  assert.equal(JSON.parse(filesMkdirRun.stdout).ok, true);
 
   const audioRun = await runCli(['audio', '--duration', '2', '--json']);
   const audioJson = JSON.parse(audioRun.stdout);
@@ -437,7 +470,16 @@ test('E2E daemon + HMAC auth + reconnect + CLI screenshot into ./screenshots_dro
   assert.equal(recordedCommands.some((c) => c.command === 'type' && c.params.mode === 'step' && c.params.delayMs === 10), true);
   assert.equal(recordedCommands.some((c) => c.command === 'type' && c.params.text === '-foo'), true);
   assert.equal(recordedCommands.some((c) => c.command === 'joystick' && c.params.dx === -120 && c.params.dy === -40), true);
+  assert.equal(recordedCommands.some((c) => c.command === 'ui_tree' && c.params.includeAll === undefined), true);
+  assert.equal(recordedCommands.some((c) => c.command === 'ui_tree' && c.params.includeAll === true), true);
   assert.equal(recordedCommands.some((c) => c.command === 'key' && c.params.key === 'LOCK_SCREEN'), true);
+  assert.equal(recordedCommands.some((c) => c.command === 'launch' && c.params.packageName === 'com.android.settings'), true);
+  assert.equal(recordedCommands.some((c) => c.command === 'open_url' && c.params.url === 'https://example.com'), true);
+  assert.equal(recordedCommands.some((c) => c.command === 'clipboard' && c.params.action === 'set' && c.params.text === 'copied'), true);
+  assert.equal(recordedCommands.some((c) => c.command === 'clipboard' && c.params.action === 'get'), true);
+  assert.equal(recordedCommands.some((c) => c.command === 'device_info'), true);
+  assert.equal(recordedCommands.some((c) => c.command === 'files.ls' && c.params.path === ''), true);
+  assert.equal(recordedCommands.some((c) => c.command === 'files.mkdir' && c.params.path === 'Docs/Sub'), true);
 
   // 7. Stop daemon via CLI
   const stopRun = await runCli(['stop', '--json']);
