@@ -24,7 +24,7 @@ Options:
   --host <ip>            Bind host (default: 127.0.0.1)
   --port <num>           WebSocket listen port (default: 8765)
   --public-url <url>     Public ws:// or wss:// URL printed with pairing code
-  --out-dir <path>       Default capture directory (default: ./screenshots_droidC)
+  --out-dir <path>       Capture directory recorded in daemon state (default: ./screenshots_droidC)
   --daemon               Run server detached in background
   --idle-timeout <sec>   Auto-shutdown after N idle seconds (0 = disabled)
   --json                 Output startup info as JSON (best with --daemon)

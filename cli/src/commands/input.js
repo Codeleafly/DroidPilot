@@ -19,7 +19,7 @@ import {
 } from './helpers.js';
 
 export const INPUT_HELP = {
-  tap: `Usage: droidpilot tap --x <int> --y <int> [--duration <ms>] [--human] [--jitter <px>] [--json]\n`,
+  tap: `Usage: droidpilot tap --x <int> --y <int> [--duration 50] [--human] [--jitter <px>] [--json]\n`,
   'long-press': `Usage: droidpilot long-press --x <int> --y <int> [--duration 600] [--human] [--jitter <px>] [--json]\n`,
   swipe: `Usage: droidpilot swipe --x1 <int> --y1 <int> --x2 <int> --y2 <int> [--duration 300] [--human] [--curve <int>] [--jitter <px>] [--json]\n`,
   pinch: `Usage: droidpilot pinch --x <int> --y <int> --scale <float> [--spread 250] [--duration 350] [--json]\n`,

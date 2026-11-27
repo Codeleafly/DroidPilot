@@ -525,7 +525,7 @@ class PilotForegroundService : Service() {
                 "screenshot" -> {
                     val req = CommandValidator.parseScreenshot(params)
                     val acc = PilotAccessibilityService.instance
-                    if (req.includeUi && acc == null) {
+                    if ((req.includeUi || req.method == "accessibility") && acc == null) {
                         throw AccessibilityDisabledException()
                     }
                     val captured = ScreenCaptureManager.capturePng(this, req.method, acc)

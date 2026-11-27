@@ -8,6 +8,13 @@
 -keepclasseswithmembers class dev.droidpilot.app.protocol.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
+-keep,includedescriptorclasses class dev.droidpilot.app.files.**$$serializer { *; }
+-keepclassmembers class dev.droidpilot.app.files.** {
+    *** Companion;
+}
+-keepclasseswithmembers class dev.droidpilot.app.files.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
 
 # OkHttp
 -dontwarn okhttp3.**

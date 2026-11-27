@@ -15,7 +15,7 @@ export const FILES_HELP = `Usage: droidpilot files <ls|read|write|mkdir> [option
 Manage files on the connected Android device (all-files in github flavor, SAF folder in play flavor).
 
 Subcommands:
-  ls     --path "<dir>"
+  ls     [--path "<dir>"]
   read   --path "<remote_file>" [--out <local_file>] [--out-dir ./files_droidC]
   write  --in <local_file> --path "<remote_file>"
   mkdir  --path "<dir>"

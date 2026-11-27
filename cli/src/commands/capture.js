@@ -144,9 +144,10 @@ export async function runUiTreeCommand(args) {
   }
 
   const timeoutMs = parseTimeoutMs(values.timeout);
+  const params = values['include-all'] ? { includeAll: true } : {};
   const res = await dispatchDeviceCommand({
     action: 'ui_tree',
-    params: { includeAll: values['include-all'] },
+    params,
     timeoutMs,
   });
 

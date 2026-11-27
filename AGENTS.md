@@ -3,7 +3,7 @@
 ## Project Overview
 
 DroidPilot is an open-source remote Android automation bridge built for shell-capable AI coding agents (e.g., Antigravity, Claude Code, Codex) and developers:
-- **`cli/` (`droidpilot`, alias `droidc`)**: Pure Node.js ESM CLI hosting an RFC 6455 WebSocket server (`serve` daemon + local IPC) and flag-driven one-shot commands. Saves screenshots and paired UI coordinate maps to `./screenshots_droidC/` by default.
+- **`cli/` (`droidpilot`, alias `droidc`)**: Pure Node.js ESM CLI hosting an RFC 6455 WebSocket server (`serve` daemon + local IPC) and flag-driven one-shot commands. Saves screenshots and paired UI coordinate maps to `./screenshots_droidC/` (audio clips to `./audio_droidC/`, downloaded files to `./files_droidC/`) by default.
 - **`android/`**: Kotlin Android companion app built around `AccessibilityService` (UI hierarchy + exact coordinates + multi-touch gestures + Android 11+ screenshots), `MediaProjection` + `AudioPlaybackCapture` (fallback screenshots & internal audio clips), and flavor-aware file system access.
 - **`.github/workflows/`**: CI/CD pipelines building and testing the Android APK (`github` flavor) and AAB (`play` flavor) on GitHub runners.
 
@@ -26,9 +26,9 @@ Read [PLAN.md](PLAN.md) before modifying architecture, wire protocol, or build f
   ```
 
 ### Android (`android/`) — Run in GitHub Actions CI ONLY
-- Debug lint, unit tests, and APK build (run inside `android/` via CI `setup-gradle`):
+- Debug lint, unit tests, and APK builds (run inside `android/` via CI `setup-gradle`):
   ```bash
-  gradle :app:lintGithubDebug :app:testGithubDebugUnitTest :app:assembleGithubDebug --no-daemon
+  gradle :app:lintGithubDebug :app:lintPlayDebug :app:testGithubDebugUnitTest :app:testPlayDebugUnitTest :app:assembleGithubDebug :app:assemblePlayDebug --no-daemon
   ```
 - Release artifacts (CI release tags `v*`):
   ```bash
