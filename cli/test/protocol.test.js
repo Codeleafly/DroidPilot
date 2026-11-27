@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  ALLOWED_KEYS,
   ERROR_CODES,
   ProtocolError,
   decodeBinaryFrame,
@@ -44,21 +45,136 @@ test('decodeBinaryFrame rejects truncated or malformed metadata frames', () => {
   assert.throws(() => decodeBinaryFrame(badJson), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
 });
 
-test('validateCommandParams validates valid commands and rejects invalid parameters', () => {
-  assert.doesNotThrow(() => validateCommandParams('tap', { x: 100, y: 200 }));
+test('validateCommandParams validates core and gaming commands cleanly', () => {
+  assert.doesNotThrow(() => validateCommandParams('tap', { x: 100, y: 200, human: true, jitter: 5 }));
+  assert.doesNotThrow(() => validateCommandParams('long_press', { x: 100, y: 200, durationMs: 650, human: true, jitter: 3 }));
+  assert.doesNotThrow(() => validateCommandParams('swipe', { x1: 100, y1: 1500, x2: 100, y2: 500, durationMs: 320, human: true, curve: -45, jitter: 4 }));
   assert.doesNotThrow(() => validateCommandParams('pinch', { x: 540, y: 1200, scale: 1.5, spread: 250, durationMs: 350 }));
-  assert.doesNotThrow(() => validateCommandParams('gesture', { strokes: [{ points: [[10, 20], [30, 40]], startMs: 0, durationMs: 250 }] }));
-  assert.doesNotThrow(() => validateCommandParams('key', { key: 'home' }));
+  assert.doesNotThrow(() => validateCommandParams('gesture', { strokes: [{ points: [[10, 20], [30, 40], [50, 20]], startMs: 0, durationMs: 250, smooth: true }] }));
+  assert.doesNotThrow(() =>
+    validateCommandParams('gesture', {
+      segments: [
+        { strokes: [{ id: 's1', points: [[100, 100], [300, 100]], durationMs: 150, willContinue: true }] },
+        { strokes: [{ continuesFrom: 's1', points: [[300, 100], [300, 300]], durationMs: 150 }] },
+      ],
+    }),
+  );
+  assert.doesNotThrow(() => validateCommandParams('multi_tap', { points: [[200, 1600], [900, 1800]], durationMs: 50, staggerMs: 10, human: true, jitter: 3 }));
+  assert.doesNotThrow(() =>
+    validateCommandParams('joystick', {
+      x: 240,
+      y: 1800,
+      angle: 90,
+      distance: 140,
+      moveMs: 120,
+      holdMs: 800,
+      buttons: [{ x: 950, y: 1750, atMs: 150, durationMs: 60 }],
+    }),
+  );
+  assert.doesNotThrow(() => validateCommandParams('joystick', { x: 240, y: 1800, dx: -100, dy: 40, holdMs: 400 }));
+  assert.doesNotThrow(() => validateCommandParams('joystick', { x: 240, y: 1800, waypoints: [[300, 1750], [350, 1700]], holdMs: 0 }));
+  assert.doesNotThrow(() => validateCommandParams('two_finger_swipe', { x1: 540, y1: 1400, x2: 540, y2: 600, spacing: 140, durationMs: 350, human: true }));
+  assert.doesNotThrow(() => validateCommandParams('rotate', { x: 540, y: 1200, angle: -90, radius: 200, durationMs: 400 }));
+  assert.doesNotThrow(() => validateCommandParams('combo', { x: 900, y: 1800, count: 10, intervalMs: 30, durationMs: 25, jitter: 4 }));
+  assert.doesNotThrow(() =>
+    validateCommandParams('combo', {
+      steps: [
+        { type: 'tap', x: 500, y: 500 },
+        { type: 'wait', durationMs: 100 },
+        { type: 'swipe', x1: 200, y1: 1000, x2: 200, y2: 400, curve: 30 },
+        { type: 'multi_tap', points: [[100, 100], [200, 200]] },
+        { type: 'joystick', x: 240, y: 1800, angle: 45, distance: 120, holdMs: 300 },
+        { type: 'key', key: 'DPAD_CENTER' },
+      ],
+    }),
+  );
+  assert.doesNotThrow(() => validateCommandParams('type', { text: 'hello', clear: true, submit: true, mode: 'step', delayMs: 25 }));
+  for (const key of ALLOWED_KEYS) {
+    assert.doesNotThrow(() => validateCommandParams('key', { key: key.toLowerCase() }));
+  }
   assert.doesNotThrow(() => validateCommandParams('clipboard', { action: 'set', text: 'hello' }));
+});
 
+test('validateCommandParams rejects invalid inputs and enforces gaming bounds', () => {
   assert.throws(() => validateCommandParams('bogus', {}), (err) => err.code === ERROR_CODES.ERR_UNKNOWN_COMMAND);
   assert.throws(() => validateCommandParams('tap', { x: -5, y: 10 }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
+  assert.throws(() => validateCommandParams('tap', { x: 10, y: 10, jitter: 250 }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
+  assert.throws(() => validateCommandParams('swipe', { x1: 1, y1: 1, x2: 2, y2: 2, curve: 5000 }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
   assert.throws(() => validateCommandParams('key', { key: 'ALT_F4' }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
+  assert.throws(() => validateCommandParams('type', { text: 'hi', mode: 'telepathy' }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
+  assert.throws(() => validateCommandParams('type', { text: 'hi', delayMs: 5000 }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
   assert.throws(() => validateCommandParams('audio', { durationSec: 99 }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
   assert.throws(() => validateCommandParams('clipboard', { action: 'set' }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
   assert.throws(() => validateCommandParams('gesture', { strokes: [{ points: [[-1, 10]] }] }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
   assert.throws(
     () => validateCommandParams('gesture', { strokes: [{ points: [[10, 10]], startMs: 40_000, durationMs: 30_000 }] }),
+    (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD,
+  );
+  assert.throws(
+    () => validateCommandParams('gesture', { strokes: [{ points: [[10, 10]], willContinue: true }] }),
+    (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD,
+  );
+  assert.throws(
+    () =>
+      validateCommandParams('gesture', {
+        segments: [{ strokes: [{ id: 'a', points: [[10, 10]], willContinue: true }] }],
+      }),
+    (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD,
+  );
+  assert.throws(
+    () =>
+      validateCommandParams('gesture', {
+        segments: [
+          { strokes: [{ id: 'a', points: [[10, 10]], willContinue: true }] },
+          { strokes: [{ continuesFrom: 'missing', points: [[10, 10]] }] },
+        ],
+      }),
+    (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD,
+  );
+  assert.throws(
+    () =>
+      validateCommandParams('gesture', {
+        segments: [
+          { strokes: [{ id: 'a', points: [[10, 10]], willContinue: true }] },
+          { strokes: [{ continuesFrom: 'a', startMs: 20, points: [[10, 10]] }] },
+        ],
+      }),
+    (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD,
+  );
+  assert.throws(() => validateCommandParams('multi_tap', { points: [[100, 100]] }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
+  assert.throws(
+    () => validateCommandParams('multi_tap', { points: Array.from({ length: 11 }, (_, i) => [i * 10, 100]) }),
+    (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD,
+  );
+  assert.throws(
+    () => validateCommandParams('joystick', { x: 200, y: 1800, angle: 90, distance: 100, dx: 50, dy: 50 }),
+    (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD,
+  );
+  assert.throws(
+    () =>
+      validateCommandParams('joystick', {
+        x: 200,
+        y: 1800,
+        dx: 50,
+        dy: 0,
+        moveMs: 100,
+        holdMs: 100,
+        buttons: [{ x: 900, y: 1700, atMs: 180, durationMs: 60 }],
+      }),
+    (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD,
+  );
+  assert.throws(() => validateCommandParams('two_finger_swipe', { x1: 0, y1: 0, x2: 100, y2: 100, spacing: 5 }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
+  assert.throws(() => validateCommandParams('rotate', { x: 500, y: 500, angle: 0 }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
+  assert.throws(
+    () => validateCommandParams('combo', { steps: Array.from({ length: 51 }, () => ({ type: 'tap', x: 10, y: 10 })) }),
+    (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD,
+  );
+  assert.throws(
+    () => validateCommandParams('combo', { steps: [{ type: 'wait', durationMs: 30_000 }, { type: 'wait', durationMs: 30_000 }, { type: 'tap', x: 1, y: 1 }] }),
+    (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD,
+  );
+  assert.throws(
+    () => validateCommandParams('combo', { x: 100, y: 100, count: 51 }),
     (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD,
   );
   assert.throws(() => validateCommandParams('launch', { component: 'no.slash' }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);

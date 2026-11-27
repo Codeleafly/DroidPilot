@@ -55,6 +55,8 @@ class PilotWsClient(
     private val onCommandRequest: suspend (id: String, command: String, params: kotlinx.serialization.json.JsonObject, uploadedBytes: ByteArray?) -> Unit,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile
+    private var commandJob = SupervisorJob()
     private val client = OkHttpClient.Builder()
         .pingInterval(20, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -126,6 +128,8 @@ class PilotWsClient(
         shouldStayConnected = false
         reconnectJob?.cancel()
         reconnectJob = null
+        commandJob.cancel()
+        commandJob = SupervisorJob()
         val oldWs = webSocket
         webSocket = null
         oldWs?.close(1000, "User disconnected")
@@ -315,7 +319,7 @@ class PilotWsClient(
                 val command = envelope.command ?: return
                 val params = envelope.params ?: kotlinx.serialization.json.JsonObject(emptyMap())
                 val uploadedResult = runCatching { getUploadedBytes(id) }
-                scope.launch {
+                scope.launch(commandJob) {
                     val uploaded = uploadedResult.getOrElse { err ->
                         sendCommandResponse(
                             id = id,

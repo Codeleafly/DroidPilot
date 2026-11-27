@@ -35,6 +35,11 @@ export const DEVICE_COMMANDS = new Set([
   'swipe',
   'pinch',
   'gesture',
+  'multi_tap',
+  'joystick',
+  'two_finger_swipe',
+  'rotate',
+  'combo',
   'type',
   'key',
   'launch',
@@ -56,11 +61,25 @@ export const ALLOWED_KEYS = new Set([
   'QUICK_SETTINGS',
   'POWER_DIALOG',
   'ENTER',
+  'LOCK_SCREEN',
+  'TAKE_SCREENSHOT',
+  'DPAD_UP',
+  'DPAD_DOWN',
+  'DPAD_LEFT',
+  'DPAD_RIGHT',
+  'DPAD_CENTER',
+  'TAB',
+  'ESCAPE',
 ]);
 
+export const TYPE_MODES = new Set(['auto', 'paste', 'step']);
+export const COMBO_STEP_TYPES = new Set(['tap', 'swipe', 'multi_tap', 'wait', 'key', 'joystick']);
 export const SCREENSHOT_METHODS = new Set(['auto', 'accessibility', 'projection']);
 export const AUDIO_SOURCES = new Set(['internal', 'mic']);
 export const MAX_BINARY_META_BYTES = 1024 * 1024;
+export const MAX_COMBO_STEPS = 50;
+export const MAX_GESTURE_SEGMENTS = 20;
+export const MAX_GESTURE_DURATION_MS = 60_000;
 
 export class ProtocolError extends Error {
   constructor(code, message, details = undefined) {
@@ -148,6 +167,211 @@ function assertNumber(val, name, min = 0, max = 1_000_000) {
   }
 }
 
+function assertOptionalBoolean(val, name) {
+  if (val !== undefined && typeof val !== 'boolean') {
+    throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `"${name}" must be boolean.`);
+  }
+}
+
+function assertPointList(points, name, { minPoints = 1, maxPoints = 500 } = {}) {
+  if (!Array.isArray(points) || points.length < minPoints || points.length > maxPoints) {
+    throw new ProtocolError(
+      ERROR_CODES.ERR_INVALID_PAYLOAD,
+      `"${name}" must be an array of ${minPoints}..${maxPoints} [x, y] points.`,
+    );
+  }
+  for (const pt of points) {
+    if (
+      !Array.isArray(pt) ||
+      pt.length !== 2 ||
+      !Number.isFinite(pt[0]) ||
+      !Number.isFinite(pt[1]) ||
+      pt[0] < 0 ||
+      pt[0] > 100_000 ||
+      pt[1] < 0 ||
+      pt[1] > 100_000
+    ) {
+      throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `"${name}" contains invalid [x, y] point.`);
+    }
+  }
+}
+
+function assertHumanJitter(params, prefix = '') {
+  assertOptionalBoolean(params.human, `${prefix}human`);
+  if (params.jitter !== undefined) {
+    assertInt(params.jitter, `${prefix}jitter`, 0, 200);
+  }
+}
+
+function validateStrokeSpec(stroke, label, { allowContinuations = false, prevContinuedIds = null, usedContinuations = null } = {}) {
+  if (!isPlainObject(stroke)) {
+    throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `${label} must be an object.`);
+  }
+  assertPointList(stroke.points, `${label}.points`, { minPoints: 1, maxPoints: 500 });
+
+  const startMs = stroke.startMs ?? 0;
+  const durationMs = stroke.durationMs ?? 300;
+  if (stroke.startMs !== undefined) assertInt(stroke.startMs, `${label}.startMs`, 0, MAX_GESTURE_DURATION_MS - 1);
+  if (stroke.durationMs !== undefined) assertInt(stroke.durationMs, `${label}.durationMs`, 1, MAX_GESTURE_DURATION_MS);
+  if (startMs + durationMs > MAX_GESTURE_DURATION_MS) {
+    throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `${label} startMs + durationMs exceeds ${MAX_GESTURE_DURATION_MS}ms.`);
+  }
+
+  assertOptionalBoolean(stroke.smooth, `${label}.smooth`);
+  assertOptionalBoolean(stroke.willContinue, `${label}.willContinue`);
+
+  if (stroke.id !== undefined && (typeof stroke.id !== 'string' || stroke.id.trim().length === 0 || stroke.id.length > 64)) {
+    throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `${label}.id must be a non-empty string (<= 64 chars).`);
+  }
+  if (
+    stroke.continuesFrom !== undefined &&
+    (typeof stroke.continuesFrom !== 'string' || stroke.continuesFrom.trim().length === 0 || stroke.continuesFrom.length > 64)
+  ) {
+    throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `${label}.continuesFrom must be a non-empty string.`);
+  }
+
+  if (!allowContinuations) {
+    if (stroke.willContinue === true || stroke.continuesFrom !== undefined) {
+      throw new ProtocolError(
+        ERROR_CODES.ERR_INVALID_PAYLOAD,
+        `${label} cannot use willContinue or continuesFrom outside multi-segment "segments".`,
+      );
+    }
+  } else if (stroke.continuesFrom !== undefined) {
+    if (!prevContinuedIds || !prevContinuedIds.has(stroke.continuesFrom)) {
+      throw new ProtocolError(
+        ERROR_CODES.ERR_INVALID_PAYLOAD,
+        `${label}.continuesFrom ("${stroke.continuesFrom}") does not match a willContinue stroke id from the previous segment.`,
+      );
+    }
+    if (usedContinuations?.has(stroke.continuesFrom)) {
+      throw new ProtocolError(
+        ERROR_CODES.ERR_INVALID_PAYLOAD,
+        `${label}.continuesFrom ("${stroke.continuesFrom}") cannot be continued by multiple strokes.`,
+      );
+    }
+    usedContinuations?.add(stroke.continuesFrom);
+    if (stroke.startMs !== undefined && stroke.startMs !== 0) {
+      throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `${label}.startMs must be 0 when continuing a previous stroke.`);
+    }
+  }
+
+  return startMs + durationMs;
+}
+
+function validateTapParams(params, prefix = '') {
+  assertInt(params.x, `${prefix}x`, 0, 100_000);
+  assertInt(params.y, `${prefix}y`, 0, 100_000);
+  if (params.durationMs !== undefined) assertInt(params.durationMs, `${prefix}durationMs`, 1, MAX_GESTURE_DURATION_MS);
+  assertHumanJitter(params, prefix);
+}
+
+function validateSwipeParams(params, prefix = '') {
+  assertInt(params.x1, `${prefix}x1`, 0, 100_000);
+  assertInt(params.y1, `${prefix}y1`, 0, 100_000);
+  assertInt(params.x2, `${prefix}x2`, 0, 100_000);
+  assertInt(params.y2, `${prefix}y2`, 0, 100_000);
+  if (params.durationMs !== undefined) assertInt(params.durationMs, `${prefix}durationMs`, 1, MAX_GESTURE_DURATION_MS);
+  if (params.curve !== undefined) assertInt(params.curve, `${prefix}curve`, -2_000, 2_000);
+  assertHumanJitter(params, prefix);
+}
+
+function validateMultiTapParams(params, prefix = '') {
+  assertPointList(params.points, `${prefix}points`, { minPoints: 2, maxPoints: 10 });
+  const durationMs = params.durationMs ?? 50;
+  const staggerMs = params.staggerMs ?? 0;
+  if (params.durationMs !== undefined) assertInt(params.durationMs, `${prefix}durationMs`, 1, MAX_GESTURE_DURATION_MS);
+  if (params.staggerMs !== undefined) assertInt(params.staggerMs, `${prefix}staggerMs`, 0, 5_000);
+  assertHumanJitter(params, prefix);
+  const totalSpan = (params.points.length - 1) * staggerMs + durationMs;
+  if (totalSpan > MAX_GESTURE_DURATION_MS) {
+    throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `${prefix}multi_tap total span exceeds ${MAX_GESTURE_DURATION_MS}ms.`);
+  }
+  return totalSpan;
+}
+
+function validateJoystickParams(params, prefix = '') {
+  assertInt(params.x, `${prefix}x`, 0, 100_000);
+  assertInt(params.y, `${prefix}y`, 0, 100_000);
+
+  const hasAngle = params.angle !== undefined;
+  const hasDistance = params.distance !== undefined;
+  const hasDx = params.dx !== undefined;
+  const hasDy = params.dy !== undefined;
+  const hasWaypoints = params.waypoints !== undefined;
+
+  const modeCount = Number(hasAngle || hasDistance) + Number(hasDx || hasDy) + Number(hasWaypoints);
+  if (modeCount !== 1) {
+    throw new ProtocolError(
+      ERROR_CODES.ERR_INVALID_PAYLOAD,
+      `${prefix}joystick requires exactly one target mode: (angle + distance), (dx + dy), or waypoints.`,
+    );
+  }
+
+  if (hasAngle || hasDistance) {
+    if (!hasAngle || !hasDistance) {
+      throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `${prefix}joystick polar mode requires both "angle" and "distance".`);
+    }
+    assertNumber(params.angle, `${prefix}angle`, -3_600, 3_600);
+    assertInt(params.distance, `${prefix}distance`, 1, 5_000);
+  } else if (hasDx || hasDy) {
+    if (!hasDx || !hasDy) {
+      throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `${prefix}joystick delta mode requires both "dx" and "dy".`);
+    }
+    assertInt(params.dx, `${prefix}dx`, -5_000, 5_000);
+    assertInt(params.dy, `${prefix}dy`, -5_000, 5_000);
+  } else {
+    assertPointList(params.waypoints, `${prefix}waypoints`, { minPoints: 1, maxPoints: 20 });
+  }
+
+  const defaultMoveMs = hasWaypoints ? Math.max(120, params.waypoints.length * 80) : 120;
+  const moveMs = params.moveMs ?? defaultMoveMs;
+  const holdMs = params.holdMs ?? 500;
+  if (params.moveMs !== undefined) assertInt(params.moveMs, `${prefix}moveMs`, 1, 30_000);
+  if (params.holdMs !== undefined) assertInt(params.holdMs, `${prefix}holdMs`, 0, 55_000);
+
+  const totalMs = moveMs + holdMs;
+  if (totalMs > MAX_GESTURE_DURATION_MS) {
+    throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `${prefix}joystick moveMs + holdMs exceeds ${MAX_GESTURE_DURATION_MS}ms.`);
+  }
+
+  assertHumanJitter(params, prefix);
+
+  if (params.buttons !== undefined) {
+    if (!Array.isArray(params.buttons) || params.buttons.length > 9) {
+      throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `${prefix}buttons must be an array of at most 9 action buttons.`);
+    }
+    for (const [bIdx, btn] of params.buttons.entries()) {
+      if (!isPlainObject(btn)) {
+        throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `${prefix}buttons[${bIdx}] must be an object.`);
+      }
+      assertInt(btn.x, `${prefix}buttons[${bIdx}].x`, 0, 100_000);
+      assertInt(btn.y, `${prefix}buttons[${bIdx}].y`, 0, 100_000);
+      const atMs = btn.atMs ?? 0;
+      const btnDur = btn.durationMs ?? 50;
+      if (btn.atMs !== undefined) assertInt(btn.atMs, `${prefix}buttons[${bIdx}].atMs`, 0, MAX_GESTURE_DURATION_MS - 1);
+      if (btn.durationMs !== undefined) assertInt(btn.durationMs, `${prefix}buttons[${bIdx}].durationMs`, 1, 10_000);
+      if (atMs + btnDur > totalMs) {
+        throw new ProtocolError(
+          ERROR_CODES.ERR_INVALID_PAYLOAD,
+          `${prefix}buttons[${bIdx}] atMs + durationMs (${atMs + btnDur}ms) exceeds joystick duration (${totalMs}ms).`,
+        );
+      }
+    }
+  }
+
+  return totalMs;
+}
+
+function validateKeyParams(params, prefix = '') {
+  if (typeof params.key !== 'string' || !ALLOWED_KEYS.has(params.key.toUpperCase())) {
+    throw new ProtocolError(
+      ERROR_CODES.ERR_INVALID_PAYLOAD,
+      `Invalid ${prefix}key "${params.key}". Allowed: ${Array.from(ALLOWED_KEYS).join(', ')}`,
+    );
+  }
+}
+
 /**
  * Validates command name and parameters before sending over WebSocket or IPC.
  */
@@ -165,30 +389,20 @@ export function validateCommandParams(command, params = {}) {
       if (!SCREENSHOT_METHODS.has(method)) {
         throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `Invalid screenshot method: ${method}`);
       }
-      if (params.includeUi !== undefined && typeof params.includeUi !== 'boolean') {
-        throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, '"includeUi" must be boolean.');
-      }
+      assertOptionalBoolean(params.includeUi, 'includeUi');
       break;
     }
     case 'ui_tree': {
-      if (params.includeAll !== undefined && typeof params.includeAll !== 'boolean') {
-        throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, '"includeAll" must be boolean.');
-      }
+      assertOptionalBoolean(params.includeAll, 'includeAll');
       break;
     }
     case 'tap':
     case 'long_press': {
-      assertInt(params.x, 'x', 0, 100_000);
-      assertInt(params.y, 'y', 0, 100_000);
-      if (params.durationMs !== undefined) assertInt(params.durationMs, 'durationMs', 1, 60_000);
+      validateTapParams(params);
       break;
     }
     case 'swipe': {
-      assertInt(params.x1, 'x1', 0, 100_000);
-      assertInt(params.y1, 'y1', 0, 100_000);
-      assertInt(params.x2, 'x2', 0, 100_000);
-      assertInt(params.y2, 'y2', 0, 100_000);
-      if (params.durationMs !== undefined) assertInt(params.durationMs, 'durationMs', 1, 60_000);
+      validateSwipeParams(params);
       break;
     }
     case 'pinch': {
@@ -196,37 +410,191 @@ export function validateCommandParams(command, params = {}) {
       assertInt(params.y, 'y', 0, 100_000);
       assertNumber(params.scale, 'scale', 0.05, 20);
       if (params.spread !== undefined) assertInt(params.spread, 'spread', 10, 10_000);
-      if (params.durationMs !== undefined) assertInt(params.durationMs, 'durationMs', 10, 60_000);
+      if (params.durationMs !== undefined) assertInt(params.durationMs, 'durationMs', 10, MAX_GESTURE_DURATION_MS);
       break;
     }
     case 'gesture': {
-      if (!Array.isArray(params.strokes) || params.strokes.length === 0 || params.strokes.length > 10) {
-        throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, '"strokes" must be an array of 1..10 strokes.');
+      const hasStrokes = params.strokes !== undefined;
+      const hasSegments = params.segments !== undefined;
+      if (hasStrokes === hasSegments) {
+        throw new ProtocolError(
+          ERROR_CODES.ERR_INVALID_PAYLOAD,
+          'gesture requires either "strokes" or "segments" (and not both).',
+        );
       }
-      for (const [idx, stroke] of params.strokes.entries()) {
-        if (!isPlainObject(stroke) || !Array.isArray(stroke.points) || stroke.points.length === 0) {
-          throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `Stroke[${idx}] requires non-empty "points" array.`);
+      if (hasStrokes) {
+        if (!Array.isArray(params.strokes) || params.strokes.length === 0 || params.strokes.length > 10) {
+          throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, '"strokes" must be an array of 1..10 strokes.');
         }
-        for (const pt of stroke.points) {
-          if (
-            !Array.isArray(pt) ||
-            pt.length !== 2 ||
-            !Number.isFinite(pt[0]) ||
-            !Number.isFinite(pt[1]) ||
-            pt[0] < 0 ||
-            pt[0] > 100_000 ||
-            pt[1] < 0 ||
-            pt[1] > 100_000
-          ) {
-            throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `Stroke[${idx}] contains invalid [x, y] point.`);
+        for (const [idx, stroke] of params.strokes.entries()) {
+          validateStrokeSpec(stroke, `Stroke[${idx}]`, { allowContinuations: false });
+        }
+      } else {
+        if (!Array.isArray(params.segments) || params.segments.length === 0 || params.segments.length > MAX_GESTURE_SEGMENTS) {
+          throw new ProtocolError(
+            ERROR_CODES.ERR_INVALID_PAYLOAD,
+            `"segments" must be an array of 1..${MAX_GESTURE_SEGMENTS} segments.`,
+          );
+        }
+        let prevContinuedIds = new Set();
+        let totalDurationMs = 0;
+        for (const [sIdx, seg] of params.segments.entries()) {
+          if (!isPlainObject(seg) || !Array.isArray(seg.strokes) || seg.strokes.length === 0 || seg.strokes.length > 10) {
+            throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `Segment[${sIdx}].strokes must be an array of 1..10 strokes.`);
+          }
+          const segmentIds = new Set();
+          const nextContinuedIds = new Set();
+          const usedContinuations = new Set();
+          let segmentMaxEnd = 0;
+          const isLast = sIdx === params.segments.length - 1;
+
+          for (const [idx, stroke] of seg.strokes.entries()) {
+            const label = `Segment[${sIdx}].strokes[${idx}]`;
+            const strokeEnd = validateStrokeSpec(stroke, label, {
+              allowContinuations: true,
+              prevContinuedIds,
+              usedContinuations,
+            });
+            segmentMaxEnd = Math.max(segmentMaxEnd, strokeEnd);
+
+            if (stroke.id !== undefined) {
+              if (segmentIds.has(stroke.id)) {
+                throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `Segment[${sIdx}] has duplicate stroke id "${stroke.id}".`);
+              }
+              segmentIds.add(stroke.id);
+            }
+            if (stroke.willContinue === true) {
+              if (isLast) {
+                throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `${label} cannot set willContinue=true on the final segment.`);
+              }
+              if (stroke.id !== undefined) {
+                nextContinuedIds.add(stroke.id);
+              } else {
+                // Allow single anonymous continuation only if segment has 1 willContinue stroke
+                if (nextContinuedIds.has('__anonymous__')) {
+                  throw new ProtocolError(
+                    ERROR_CODES.ERR_INVALID_PAYLOAD,
+                    `Segment[${sIdx}] has multiple willContinue strokes; assign unique "id" values.`,
+                  );
+                }
+                nextContinuedIds.add('__anonymous__');
+              }
+            }
+          }
+          totalDurationMs += segmentMaxEnd;
+          if (totalDurationMs > MAX_GESTURE_DURATION_MS) {
+            throw new ProtocolError(
+              ERROR_CODES.ERR_INVALID_PAYLOAD,
+              `gesture total duration across segments exceeds ${MAX_GESTURE_DURATION_MS}ms.`,
+            );
+          }
+          prevContinuedIds = nextContinuedIds;
+        }
+      }
+      break;
+    }
+    case 'multi_tap': {
+      validateMultiTapParams(params);
+      break;
+    }
+    case 'joystick': {
+      validateJoystickParams(params);
+      break;
+    }
+    case 'two_finger_swipe': {
+      assertInt(params.x1, 'x1', 0, 100_000);
+      assertInt(params.y1, 'y1', 0, 100_000);
+      assertInt(params.x2, 'x2', 0, 100_000);
+      assertInt(params.y2, 'y2', 0, 100_000);
+      if (params.spacing !== undefined) assertInt(params.spacing, 'spacing', 10, 2_000);
+      if (params.durationMs !== undefined) assertInt(params.durationMs, 'durationMs', 1, MAX_GESTURE_DURATION_MS);
+      assertHumanJitter(params);
+      break;
+    }
+    case 'rotate': {
+      assertInt(params.x, 'x', 0, 100_000);
+      assertInt(params.y, 'y', 0, 100_000);
+      assertNumber(params.angle, 'angle', -720, 720);
+      if (params.angle === 0) {
+        throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'Parameter "angle" for rotate must be non-zero.');
+      }
+      if (params.radius !== undefined) assertInt(params.radius, 'radius', 10, 5_000);
+      if (params.startAngle !== undefined) assertNumber(params.startAngle, 'startAngle', -3_600, 3_600);
+      if (params.durationMs !== undefined) assertInt(params.durationMs, 'durationMs', 10, MAX_GESTURE_DURATION_MS);
+      assertOptionalBoolean(params.human, 'human');
+      break;
+    }
+    case 'combo': {
+      const hasSteps = params.steps !== undefined;
+      const hasBurst = params.x !== undefined || params.y !== undefined || params.count !== undefined;
+      if (hasSteps && hasBurst) {
+        throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'combo accepts either "steps" or burst shorthand (x, y, count), not both.');
+      }
+      if (!hasSteps && !hasBurst) {
+        throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'combo requires either "steps" or burst shorthand (x, y, count).');
+      }
+
+      if (hasSteps) {
+        if (!Array.isArray(params.steps) || params.steps.length === 0 || params.steps.length > MAX_COMBO_STEPS) {
+          throw new ProtocolError(
+            ERROR_CODES.ERR_INVALID_PAYLOAD,
+            `combo "steps" must be an array of 1..${MAX_COMBO_STEPS} steps.`,
+          );
+        }
+        let totalDurationMs = 0;
+        for (const [idx, step] of params.steps.entries()) {
+          if (!isPlainObject(step) || typeof step.type !== 'string' || !COMBO_STEP_TYPES.has(step.type)) {
+            throw new ProtocolError(
+              ERROR_CODES.ERR_INVALID_PAYLOAD,
+              `steps[${idx}].type must be one of: ${Array.from(COMBO_STEP_TYPES).join(', ')}`,
+            );
+          }
+          const prefix = `steps[${idx}].`;
+          switch (step.type) {
+            case 'tap':
+              validateTapParams(step, prefix);
+              totalDurationMs += step.durationMs ?? 50;
+              break;
+            case 'swipe':
+              validateSwipeParams(step, prefix);
+              totalDurationMs += step.durationMs ?? 300;
+              break;
+            case 'multi_tap':
+              totalDurationMs += validateMultiTapParams(step, prefix);
+              break;
+            case 'wait':
+              assertInt(step.durationMs, `${prefix}durationMs`, 1, 30_000);
+              totalDurationMs += step.durationMs;
+              break;
+            case 'key':
+              validateKeyParams(step, prefix);
+              break;
+            case 'joystick':
+              totalDurationMs += validateJoystickParams(step, prefix);
+              break;
+          }
+          if (totalDurationMs > MAX_GESTURE_DURATION_MS) {
+            throw new ProtocolError(
+              ERROR_CODES.ERR_INVALID_PAYLOAD,
+              `combo total estimated duration exceeds ${MAX_GESTURE_DURATION_MS}ms.`,
+            );
           }
         }
-        const startMs = stroke.startMs ?? 0;
-        const durationMs = stroke.durationMs ?? 300;
-        if (stroke.startMs !== undefined) assertInt(stroke.startMs, `strokes[${idx}].startMs`, 0, 59_999);
-        if (stroke.durationMs !== undefined) assertInt(stroke.durationMs, `strokes[${idx}].durationMs`, 1, 60_000);
-        if (startMs + durationMs > 60_000) {
-          throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `Stroke[${idx}] startMs + durationMs exceeds 60000ms.`);
+      } else {
+        assertInt(params.x, 'x', 0, 100_000);
+        assertInt(params.y, 'y', 0, 100_000);
+        assertInt(params.count, 'count', 1, MAX_COMBO_STEPS);
+        const intervalMs = params.intervalMs ?? 40;
+        const durationMs = params.durationMs ?? 30;
+        if (params.intervalMs !== undefined) assertInt(params.intervalMs, 'intervalMs', 0, 10_000);
+        if (params.durationMs !== undefined) assertInt(params.durationMs, 'durationMs', 1, 5_000);
+        assertHumanJitter(params);
+        const totalBurstMs = params.count * durationMs + (params.count - 1) * intervalMs;
+        if (totalBurstMs > MAX_GESTURE_DURATION_MS) {
+          throw new ProtocolError(
+            ERROR_CODES.ERR_INVALID_PAYLOAD,
+            `combo burst total duration (${totalBurstMs}ms) exceeds ${MAX_GESTURE_DURATION_MS}ms.`,
+          );
         }
       }
       break;
@@ -235,15 +603,19 @@ export function validateCommandParams(command, params = {}) {
       if (typeof params.text !== 'string') {
         throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, '"text" must be a string.');
       }
+      assertOptionalBoolean(params.clear, 'clear');
+      assertOptionalBoolean(params.submit, 'submit');
+      if (params.mode !== undefined && (typeof params.mode !== 'string' || !TYPE_MODES.has(params.mode))) {
+        throw new ProtocolError(
+          ERROR_CODES.ERR_INVALID_PAYLOAD,
+          `Invalid type mode "${params.mode}". Allowed: ${Array.from(TYPE_MODES).join(', ')}`,
+        );
+      }
+      if (params.delayMs !== undefined) assertInt(params.delayMs, 'delayMs', 0, 2_000);
       break;
     }
     case 'key': {
-      if (typeof params.key !== 'string' || !ALLOWED_KEYS.has(params.key.toUpperCase())) {
-        throw new ProtocolError(
-          ERROR_CODES.ERR_INVALID_PAYLOAD,
-          `Invalid key "${params.key}". Allowed: ${Array.from(ALLOWED_KEYS).join(', ')}`,
-        );
-      }
+      validateKeyParams(params);
       break;
     }
     case 'launch': {

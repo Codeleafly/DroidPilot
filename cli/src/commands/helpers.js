@@ -3,16 +3,48 @@ import { DEFAULT_TIMEOUT_MS } from '../config.js';
 import { sendIpcCommand } from '../ipc/client.js';
 import { ERROR_CODES, ProtocolError } from '../protocol/schema.js';
 
+const NEGATIVE_NUM_RE = /^-\d+(?:\.\d+)?$/;
+
+function normalizeNegativeOptionValues(args, fullOptions) {
+  const out = [];
+  let stopParsing = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (stopParsing) {
+      out.push(arg);
+      continue;
+    }
+    if (arg === '--') {
+      stopParsing = true;
+      out.push(arg);
+      continue;
+    }
+    if (arg.startsWith('--') && !arg.includes('=')) {
+      const optName = arg.slice(2);
+      const spec = fullOptions[optName];
+      if (spec?.type === 'string' && i + 1 < args.length && NEGATIVE_NUM_RE.test(args[i + 1])) {
+        out.push(`${arg}=${args[i + 1]}`);
+        i += 1;
+        continue;
+      }
+    }
+    out.push(arg);
+  }
+  return out;
+}
+
 export function parseCommandArgs(args, options = {}, allowPositionals = false) {
+  const fullOptions = {
+    help: { type: 'boolean', short: 'h', default: false },
+    json: { type: 'boolean', default: false },
+    timeout: { type: 'string' },
+    ...options,
+  };
+  const normalizedArgs = normalizeNegativeOptionValues(args, fullOptions);
   try {
     return parseArgs({
-      args,
-      options: {
-        help: { type: 'boolean', short: 'h', default: false },
-        json: { type: 'boolean', default: false },
-        timeout: { type: 'string' },
-        ...options,
-      },
+      args: normalizedArgs,
+      options: fullOptions,
       allowPositionals,
       strict: true,
     });
@@ -53,6 +85,24 @@ export function parseFloatOpt(value, name, { min = -Infinity, max = Infinity, re
     throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `Flag --${name} must be between ${min} and ${max}.`);
   }
   return num;
+}
+
+export function parseJsonOpt(raw, name) {
+  try {
+    return JSON.parse(raw);
+  } catch (err) {
+    throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `Invalid JSON for --${name}: ${err.message}`);
+  }
+}
+
+export function parsePointPair(raw, flagName = 'point') {
+  const parts = String(raw).split(',');
+  if (parts.length !== 2) {
+    throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `Flag --${flagName} must be in "x,y" format, got "${raw}".`);
+  }
+  const x = parseIntOpt(parts[0], `${flagName}.x`, { min: 0, max: 100_000, required: true });
+  const y = parseIntOpt(parts[1], `${flagName}.y`, { min: 0, max: 100_000, required: true });
+  return [x, y];
 }
 
 export function parseTimeoutMs(rawTimeout, fallback = DEFAULT_TIMEOUT_MS) {

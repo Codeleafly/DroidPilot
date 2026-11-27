@@ -1,24 +1,43 @@
-import { ALLOWED_KEYS, ERROR_CODES, ProtocolError } from '../protocol/schema.js';
+import { DEFAULT_TIMEOUT_MS } from '../config.js';
+import {
+  ALLOWED_KEYS,
+  ERROR_CODES,
+  MAX_COMBO_STEPS,
+  ProtocolError,
+  TYPE_MODES,
+  validateCommandParams,
+} from '../protocol/schema.js';
 import {
   dispatchDeviceCommand,
   parseCommandArgs,
   parseFloatOpt,
   parseIntOpt,
+  parseJsonOpt,
+  parsePointPair,
   parseTimeoutMs,
   printResult,
 } from './helpers.js';
 
 export const INPUT_HELP = {
-  tap: `Usage: droidpilot tap --x <int> --y <int> [--duration <ms>] [--json]\n`,
-  'long-press': `Usage: droidpilot long-press --x <int> --y <int> [--duration 600] [--json]\n`,
-  swipe: `Usage: droidpilot swipe --x1 <int> --y1 <int> --x2 <int> --y2 <int> [--duration 300] [--json]\n`,
+  tap: `Usage: droidpilot tap --x <int> --y <int> [--duration <ms>] [--human] [--jitter <px>] [--json]\n`,
+  'long-press': `Usage: droidpilot long-press --x <int> --y <int> [--duration 600] [--human] [--jitter <px>] [--json]\n`,
+  swipe: `Usage: droidpilot swipe --x1 <int> --y1 <int> --x2 <int> --y2 <int> [--duration 300] [--human] [--curve <int>] [--jitter <px>] [--json]\n`,
   pinch: `Usage: droidpilot pinch --x <int> --y <int> --scale <float> [--spread 250] [--duration 350] [--json]\n`,
-  gesture: `Usage: droidpilot gesture --strokes '<json>' [--json]\n`,
-  type: `Usage: droidpilot type --text "<string>" [--clear] [--submit] [--json]\n`,
+  gesture: `Usage: droidpilot gesture (--strokes '<json>' | --segments '<json>') [--smooth] [--json]\n`,
+  'multi-tap': `Usage: droidpilot multi-tap (--points '[[x1,y1],[x2,y2],...]' | --point x,y --point x,y ...) [--duration 50] [--stagger-ms 0] [--human] [--jitter <px>] [--json]\n`,
+  joystick: `Usage: droidpilot joystick --x <int> --y <int> (--angle <deg> --distance <px> | --dx <int> --dy <int> | --waypoints '[[x,y],...]') [--move-ms 120] [--hold-ms 500] [--buttons '<json>'] [--human] [--jitter <px>] [--json]
+  Angle convention: 0=right, 90=up, 180=left, 270=down.\n`,
+  'two-finger-swipe': `Usage: droidpilot two-finger-swipe --x1 <int> --y1 <int> --x2 <int> --y2 <int> [--spacing 140] [--duration 350] [--human] [--jitter <px>] [--json]\n`,
+  rotate: `Usage: droidpilot rotate --x <int> --y <int> --angle <deg> [--radius 200] [--start-angle 0] [--duration 400] [--human] [--json]\n`,
+  combo: `Usage: droidpilot combo (--steps '<json>' | --x <int> --y <int> --count <1..50> [--interval-ms 40] [--duration-ms 30] [--jitter <px>] [--human]) [--json]
+  Step types: tap, swipe, multi_tap, wait, key, joystick (max ${MAX_COMBO_STEPS} steps, 60s cap).\n`,
+  'rapid-tap': `Usage: droidpilot rapid-tap --x <int> --y <int> [--count 5] [--interval-ms 40] [--duration-ms 30] [--jitter <px>] [--human] [--json]\n`,
+  type: `Usage: droidpilot type --text "<string>" [--clear] [--submit] [--mode auto|paste|step] [--delay-ms <ms>] [--json]\n`,
   key: `Usage: droidpilot key --key <${Array.from(ALLOWED_KEYS).join('|')}> [--json]\n`,
 };
 
 async function sendInputAction({ action, params, json, timeoutMs, message }) {
+  validateCommandParams(action, params);
   const res = await dispatchDeviceCommand({ action, params, timeoutMs });
   printResult({
     json,
@@ -27,11 +46,18 @@ async function sendInputAction({ action, params, json, timeoutMs, message }) {
   });
 }
 
+function resolveAutoTimeout(rawTimeout, estimatedDurationMs = 0) {
+  const autoFallback = Math.max(DEFAULT_TIMEOUT_MS, estimatedDurationMs + 5_000);
+  return parseTimeoutMs(rawTimeout, autoFallback);
+}
+
 export async function runTapCommand(args, { isLongPress = false } = {}) {
   const { values } = parseCommandArgs(args, {
     x: { type: 'string' },
     y: { type: 'string' },
     duration: { type: 'string' },
+    human: { type: 'boolean', default: false },
+    jitter: { type: 'string' },
   });
   if (values.help) {
     process.stdout.write(isLongPress ? INPUT_HELP['long-press'] : INPUT_HELP.tap);
@@ -45,13 +71,18 @@ export async function runTapCommand(args, { isLongPress = false } = {}) {
     max: 60_000,
     defaultValue: isLongPress ? 600 : 50,
   });
+  const jitter = parseIntOpt(values.jitter, 'jitter', { min: 0, max: 200 });
+
+  const params = { x, y, durationMs };
+  if (values.human) params.human = true;
+  if (jitter !== undefined) params.jitter = jitter;
 
   const action = isLongPress ? 'long_press' : 'tap';
   await sendInputAction({
     action,
-    params: { x, y, durationMs },
+    params,
     json: values.json,
-    timeoutMs: parseTimeoutMs(values.timeout),
+    timeoutMs: resolveAutoTimeout(values.timeout, durationMs),
     message: `${isLongPress ? 'Long-pressed' : 'Tapped'} (${x}, ${y}) for ${durationMs}ms`,
   });
 }
@@ -63,6 +94,9 @@ export async function runSwipeCommand(args) {
     x2: { type: 'string' },
     y2: { type: 'string' },
     duration: { type: 'string', default: '300' },
+    human: { type: 'boolean', default: false },
+    curve: { type: 'string' },
+    jitter: { type: 'string' },
   });
   if (values.help) {
     process.stdout.write(INPUT_HELP.swipe);
@@ -74,12 +108,19 @@ export async function runSwipeCommand(args) {
   const x2 = parseIntOpt(values.x2, 'x2', { min: 0, max: 100_000, required: true });
   const y2 = parseIntOpt(values.y2, 'y2', { min: 0, max: 100_000, required: true });
   const durationMs = parseIntOpt(values.duration, 'duration', { min: 1, max: 60_000 });
+  const curve = parseIntOpt(values.curve, 'curve', { min: -2_000, max: 2_000 });
+  const jitter = parseIntOpt(values.jitter, 'jitter', { min: 0, max: 200 });
+
+  const params = { x1, y1, x2, y2, durationMs };
+  if (values.human) params.human = true;
+  if (curve !== undefined) params.curve = curve;
+  if (jitter !== undefined) params.jitter = jitter;
 
   await sendInputAction({
     action: 'swipe',
-    params: { x1, y1, x2, y2, durationMs },
+    params,
     json: values.json,
-    timeoutMs: parseTimeoutMs(values.timeout),
+    timeoutMs: resolveAutoTimeout(values.timeout, durationMs),
     message: `Swiped (${x1}, ${y1}) -> (${x2}, ${y2}) in ${durationMs}ms`,
   });
 }
@@ -107,36 +148,349 @@ export async function runPinchCommand(args) {
     action: 'pinch',
     params: { x, y, scale, spread, durationMs },
     json: values.json,
-    timeoutMs: parseTimeoutMs(values.timeout),
+    timeoutMs: resolveAutoTimeout(values.timeout, durationMs),
     message: `Pinched at (${x}, ${y}) scale=${scale} spread=${spread} in ${durationMs}ms`,
   });
+}
+
+function applyDefaultSmooth(strokes, defaultSmooth) {
+  if (!defaultSmooth || !Array.isArray(strokes)) return strokes;
+  return strokes.map((s) => (s && typeof s === 'object' && s.smooth === undefined ? { ...s, smooth: true } : s));
 }
 
 export async function runGestureCommand(args) {
   const { values } = parseCommandArgs(args, {
     strokes: { type: 'string' },
+    segments: { type: 'string' },
+    smooth: { type: 'boolean', default: false },
   });
   if (values.help) {
     process.stdout.write(INPUT_HELP.gesture);
     return;
   }
-  if (!values.strokes) {
-    throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'Missing required flag --strokes.');
+  if (!values.strokes && !values.segments) {
+    throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'Missing required flag --strokes or --segments.');
+  }
+  if (values.strokes && values.segments) {
+    throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'Pass either --strokes or --segments, not both.');
   }
 
-  let strokes;
-  try {
-    strokes = JSON.parse(values.strokes);
-  } catch (err) {
-    throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `Invalid JSON for --strokes: ${err.message}`);
+  let params;
+  let estimatedMs = 0;
+  let summary = '';
+
+  if (values.strokes) {
+    const strokes = applyDefaultSmooth(parseJsonOpt(values.strokes, 'strokes'), values.smooth);
+    params = { strokes };
+    if (Array.isArray(strokes)) {
+      estimatedMs = strokes.reduce((acc, s) => Math.max(acc, (s?.startMs ?? 0) + (s?.durationMs ?? 300)), 0);
+    }
+    summary = `Dispatched multi-stroke gesture (${Array.isArray(strokes) ? strokes.length : 0} strokes)`;
+  } else {
+    let segments = parseJsonOpt(values.segments, 'segments');
+    if (values.smooth && Array.isArray(segments)) {
+      segments = segments.map((seg) =>
+        seg && typeof seg === 'object' ? { ...seg, strokes: applyDefaultSmooth(seg.strokes, true) } : seg,
+      );
+    }
+    params = { segments };
+    if (Array.isArray(segments)) {
+      estimatedMs = segments.reduce((sum, seg) => {
+        const segMax = Array.isArray(seg?.strokes)
+          ? seg.strokes.reduce((acc, s) => Math.max(acc, (s?.startMs ?? 0) + (s?.durationMs ?? 300)), 0)
+          : 0;
+        return sum + segMax;
+      }, 0);
+    }
+    summary = `Dispatched chained gesture (${Array.isArray(segments) ? segments.length : 0} segments)`;
   }
 
   await sendInputAction({
     action: 'gesture',
-    params: { strokes },
+    params,
     json: values.json,
-    timeoutMs: parseTimeoutMs(values.timeout),
-    message: `Dispatched multi-stroke gesture (${Array.isArray(strokes) ? strokes.length : 0} strokes)`,
+    timeoutMs: resolveAutoTimeout(values.timeout, estimatedMs),
+    message: summary,
+  });
+}
+
+export async function runMultiTapCommand(args) {
+  const { values } = parseCommandArgs(args, {
+    points: { type: 'string' },
+    point: { type: 'string', multiple: true },
+    duration: { type: 'string', default: '50' },
+    'stagger-ms': { type: 'string', default: '0' },
+    human: { type: 'boolean', default: false },
+    jitter: { type: 'string' },
+  });
+  if (values.help) {
+    process.stdout.write(INPUT_HELP['multi-tap']);
+    return;
+  }
+
+  const hasPointsJson = values.points !== undefined;
+  const hasPointFlags = Array.isArray(values.point) && values.point.length > 0;
+  if (!hasPointsJson && !hasPointFlags) {
+    throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'Missing required flag --points or --point x,y.');
+  }
+  if (hasPointsJson && hasPointFlags) {
+    throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'Pass either --points or repeated --point, not both.');
+  }
+
+  const points = hasPointsJson
+    ? parseJsonOpt(values.points, 'points')
+    : values.point.map((raw) => parsePointPair(raw, 'point'));
+
+  const durationMs = parseIntOpt(values.duration, 'duration', { min: 1, max: 60_000 });
+  const staggerMs = parseIntOpt(values['stagger-ms'], 'stagger-ms', { min: 0, max: 5_000 });
+  const jitter = parseIntOpt(values.jitter, 'jitter', { min: 0, max: 200 });
+
+  const params = { points, durationMs, staggerMs };
+  if (values.human) params.human = true;
+  if (jitter !== undefined) params.jitter = jitter;
+
+  const estimatedMs = Array.isArray(points) ? Math.max(0, points.length - 1) * staggerMs + durationMs : durationMs;
+
+  await sendInputAction({
+    action: 'multi_tap',
+    params,
+    json: values.json,
+    timeoutMs: resolveAutoTimeout(values.timeout, estimatedMs),
+    message: `Multi-tapped ${Array.isArray(points) ? points.length : 0} point(s) for ${durationMs}ms`,
+  });
+}
+
+export async function runJoystickCommand(args) {
+  const { values } = parseCommandArgs(args, {
+    x: { type: 'string' },
+    y: { type: 'string' },
+    angle: { type: 'string' },
+    distance: { type: 'string' },
+    dx: { type: 'string' },
+    dy: { type: 'string' },
+    waypoints: { type: 'string' },
+    'move-ms': { type: 'string' },
+    'hold-ms': { type: 'string', default: '500' },
+    buttons: { type: 'string' },
+    human: { type: 'boolean', default: false },
+    jitter: { type: 'string' },
+  });
+  if (values.help) {
+    process.stdout.write(INPUT_HELP.joystick);
+    return;
+  }
+
+  const x = parseIntOpt(values.x, 'x', { min: 0, max: 100_000, required: true });
+  const y = parseIntOpt(values.y, 'y', { min: 0, max: 100_000, required: true });
+  const holdMs = parseIntOpt(values['hold-ms'], 'hold-ms', { min: 0, max: 55_000 });
+  const jitter = parseIntOpt(values.jitter, 'jitter', { min: 0, max: 200 });
+
+  const params = { x, y, holdMs };
+  let defaultMoveMs = 120;
+
+  if (values.angle !== undefined || values.distance !== undefined) {
+    if (values.angle === undefined || values.distance === undefined) {
+      throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'Polar joystick mode requires both --angle and --distance.');
+    }
+    params.angle = parseFloatOpt(values.angle, 'angle', { min: -3_600, max: 3_600, required: true });
+    params.distance = parseIntOpt(values.distance, 'distance', { min: 1, max: 5_000, required: true });
+  }
+  if (values.dx !== undefined || values.dy !== undefined) {
+    if (values.dx === undefined || values.dy === undefined) {
+      throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'Delta joystick mode requires both --dx and --dy.');
+    }
+    params.dx = parseIntOpt(values.dx, 'dx', { min: -5_000, max: 5_000, required: true });
+    params.dy = parseIntOpt(values.dy, 'dy', { min: -5_000, max: 5_000, required: true });
+  }
+  if (values.waypoints !== undefined) {
+    params.waypoints = parseJsonOpt(values.waypoints, 'waypoints');
+    if (Array.isArray(params.waypoints)) {
+      defaultMoveMs = Math.max(120, params.waypoints.length * 80);
+    }
+  }
+
+  const moveMs = parseIntOpt(values['move-ms'], 'move-ms', {
+    min: 1,
+    max: 30_000,
+    defaultValue: defaultMoveMs,
+  });
+  params.moveMs = moveMs;
+
+  if (values.buttons !== undefined) {
+    params.buttons = parseJsonOpt(values.buttons, 'buttons');
+  }
+  if (values.human) params.human = true;
+  if (jitter !== undefined) params.jitter = jitter;
+
+  await sendInputAction({
+    action: 'joystick',
+    params,
+    json: values.json,
+    timeoutMs: resolveAutoTimeout(values.timeout, moveMs + holdMs),
+    message: `Joystick from (${x}, ${y}) move=${moveMs}ms hold=${holdMs}ms`,
+  });
+}
+
+export async function runTwoFingerSwipeCommand(args) {
+  const { values } = parseCommandArgs(args, {
+    x1: { type: 'string' },
+    y1: { type: 'string' },
+    x2: { type: 'string' },
+    y2: { type: 'string' },
+    spacing: { type: 'string', default: '140' },
+    duration: { type: 'string', default: '350' },
+    human: { type: 'boolean', default: false },
+    jitter: { type: 'string' },
+  });
+  if (values.help) {
+    process.stdout.write(INPUT_HELP['two-finger-swipe']);
+    return;
+  }
+
+  const x1 = parseIntOpt(values.x1, 'x1', { min: 0, max: 100_000, required: true });
+  const y1 = parseIntOpt(values.y1, 'y1', { min: 0, max: 100_000, required: true });
+  const x2 = parseIntOpt(values.x2, 'x2', { min: 0, max: 100_000, required: true });
+  const y2 = parseIntOpt(values.y2, 'y2', { min: 0, max: 100_000, required: true });
+  const spacing = parseIntOpt(values.spacing, 'spacing', { min: 10, max: 2_000 });
+  const durationMs = parseIntOpt(values.duration, 'duration', { min: 1, max: 60_000 });
+  const jitter = parseIntOpt(values.jitter, 'jitter', { min: 0, max: 200 });
+
+  const params = { x1, y1, x2, y2, spacing, durationMs };
+  if (values.human) params.human = true;
+  if (jitter !== undefined) params.jitter = jitter;
+
+  await sendInputAction({
+    action: 'two_finger_swipe',
+    params,
+    json: values.json,
+    timeoutMs: resolveAutoTimeout(values.timeout, durationMs),
+    message: `Two-finger swiped (${x1}, ${y1}) -> (${x2}, ${y2}) spacing=${spacing} in ${durationMs}ms`,
+  });
+}
+
+export async function runRotateCommand(args) {
+  const { values } = parseCommandArgs(args, {
+    x: { type: 'string' },
+    y: { type: 'string' },
+    angle: { type: 'string' },
+    radius: { type: 'string', default: '200' },
+    'start-angle': { type: 'string', default: '0' },
+    duration: { type: 'string', default: '400' },
+    human: { type: 'boolean', default: false },
+  });
+  if (values.help) {
+    process.stdout.write(INPUT_HELP.rotate);
+    return;
+  }
+
+  const x = parseIntOpt(values.x, 'x', { min: 0, max: 100_000, required: true });
+  const y = parseIntOpt(values.y, 'y', { min: 0, max: 100_000, required: true });
+  const angle = parseFloatOpt(values.angle, 'angle', { min: -720, max: 720, required: true });
+  const radius = parseIntOpt(values.radius, 'radius', { min: 10, max: 5_000 });
+  const startAngle = parseFloatOpt(values['start-angle'], 'start-angle', { min: -3_600, max: 3_600 });
+  const durationMs = parseIntOpt(values.duration, 'duration', { min: 10, max: 60_000 });
+
+  const params = { x, y, angle, radius, startAngle, durationMs };
+  if (values.human) params.human = true;
+
+  await sendInputAction({
+    action: 'rotate',
+    params,
+    json: values.json,
+    timeoutMs: resolveAutoTimeout(values.timeout, durationMs),
+    message: `Rotated ${angle}deg around (${x}, ${y}) radius=${radius} in ${durationMs}ms`,
+  });
+}
+
+function estimateStepsMs(steps) {
+  if (!Array.isArray(steps)) return 0;
+  let total = 0;
+  for (const s of steps) {
+    if (!s || typeof s !== 'object') continue;
+    switch (s.type) {
+      case 'tap':
+        total += s.durationMs ?? 50;
+        break;
+      case 'swipe':
+        total += s.durationMs ?? 300;
+        break;
+      case 'multi_tap':
+        total += (Array.isArray(s.points) ? Math.max(0, s.points.length - 1) : 0) * (s.staggerMs ?? 0) + (s.durationMs ?? 50);
+        break;
+      case 'wait':
+        total += s.durationMs ?? 0;
+        break;
+      case 'joystick':
+        total += (s.moveMs ?? (Array.isArray(s.waypoints) ? Math.max(120, s.waypoints.length * 80) : 120)) + (s.holdMs ?? 500);
+        break;
+      default:
+        break;
+    }
+  }
+  return total;
+}
+
+export async function runComboCommand(args, { isRapidTap = false } = {}) {
+  const options = isRapidTap
+    ? {
+        x: { type: 'string' },
+        y: { type: 'string' },
+        count: { type: 'string', default: '5' },
+        'interval-ms': { type: 'string', default: '40' },
+        'duration-ms': { type: 'string', default: '30' },
+        jitter: { type: 'string' },
+        human: { type: 'boolean', default: false },
+      }
+    : {
+        steps: { type: 'string' },
+        x: { type: 'string' },
+        y: { type: 'string' },
+        count: { type: 'string' },
+        'interval-ms': { type: 'string', default: '40' },
+        'duration-ms': { type: 'string', default: '30' },
+        jitter: { type: 'string' },
+        human: { type: 'boolean', default: false },
+      };
+
+  const { values } = parseCommandArgs(args, options);
+  if (values.help) {
+    process.stdout.write(isRapidTap ? INPUT_HELP['rapid-tap'] : INPUT_HELP.combo);
+    return;
+  }
+
+  let params;
+  let estimatedMs = 0;
+  let message;
+
+  if (!isRapidTap && values.steps !== undefined) {
+    if (values.x !== undefined || values.y !== undefined || values.count !== undefined) {
+      throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'Pass either --steps or burst shorthand (--x --y --count), not both.');
+    }
+    const steps = parseJsonOpt(values.steps, 'steps');
+    params = { steps };
+    estimatedMs = estimateStepsMs(steps);
+    message = `Executed combo sequence (${Array.isArray(steps) ? steps.length : 0} steps)`;
+  } else {
+    const x = parseIntOpt(values.x, 'x', { min: 0, max: 100_000, required: true });
+    const y = parseIntOpt(values.y, 'y', { min: 0, max: 100_000, required: true });
+    const count = parseIntOpt(values.count, 'count', { min: 1, max: MAX_COMBO_STEPS, required: true });
+    const intervalMs = parseIntOpt(values['interval-ms'], 'interval-ms', { min: 0, max: 10_000 });
+    const durationMs = parseIntOpt(values['duration-ms'], 'duration-ms', { min: 1, max: 5_000 });
+    const jitter = parseIntOpt(values.jitter, 'jitter', { min: 0, max: 200 });
+
+    params = { x, y, count, intervalMs, durationMs };
+    if (values.human) params.human = true;
+    if (jitter !== undefined) params.jitter = jitter;
+    estimatedMs = count * durationMs + (count - 1) * intervalMs;
+    message = `Rapid-tapped (${x}, ${y}) x${count} (interval=${intervalMs}ms, duration=${durationMs}ms)`;
+  }
+
+  await sendInputAction({
+    action: 'combo',
+    params,
+    json: values.json,
+    timeoutMs: resolveAutoTimeout(values.timeout, estimatedMs),
+    message,
   });
 }
 
@@ -145,6 +499,8 @@ export async function runTypeCommand(args) {
     text: { type: 'string' },
     clear: { type: 'boolean', default: false },
     submit: { type: 'boolean', default: false },
+    mode: { type: 'string', default: 'auto' },
+    'delay-ms': { type: 'string' },
   });
   if (values.help) {
     process.stdout.write(INPUT_HELP.type);
@@ -154,16 +510,35 @@ export async function runTypeCommand(args) {
     throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'Missing required flag --text.');
   }
 
+  const mode = String(values.mode).toLowerCase();
+  if (!TYPE_MODES.has(mode)) {
+    throw new ProtocolError(
+      ERROR_CODES.ERR_INVALID_PAYLOAD,
+      `Invalid --mode "${values.mode}". Allowed: ${Array.from(TYPE_MODES).join(', ')}`,
+    );
+  }
+  const delayMs = parseIntOpt(values['delay-ms'], 'delay-ms', {
+    min: 0,
+    max: 2_000,
+    defaultValue: mode === 'step' ? 35 : 0,
+  });
+
+  const params = {
+    text: values.text,
+    clear: values.clear,
+    submit: values.submit,
+  };
+  if (mode !== 'auto') params.mode = mode;
+  if (delayMs > 0 || values['delay-ms'] !== undefined) params.delayMs = delayMs;
+
+  const estimatedMs = mode === 'step' ? values.text.length * (delayMs + 15) : 0;
+
   await sendInputAction({
     action: 'type',
-    params: {
-      text: values.text,
-      clear: values.clear,
-      submit: values.submit,
-    },
+    params,
     json: values.json,
-    timeoutMs: parseTimeoutMs(values.timeout),
-    message: `Typed ${values.text.length} character(s)${values.submit ? ' and submitted' : ''}`,
+    timeoutMs: resolveAutoTimeout(values.timeout, estimatedMs),
+    message: `Typed ${values.text.length} character(s) via ${mode}${values.submit ? ' and submitted' : ''}`,
   });
 }
 
