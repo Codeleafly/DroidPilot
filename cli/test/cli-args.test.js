@@ -12,6 +12,7 @@ import { ERROR_CODES, ProtocolError } from '../src/protocol/schema.js';
 
 const execFileAsync = promisify(execFile);
 const CLI_BIN = fileURLToPath(new URL('../bin/droidpilot.js', import.meta.url));
+const CLI_PKG = fileURLToPath(new URL('../package.json', import.meta.url));
 
 async function runCli(args, env = {}) {
   try {
@@ -64,6 +65,20 @@ test('prints --help and --version cleanly including gaming commands', async () =
     assert.equal(res.code, 0, `Expected files ${filesSub} --help to exit 0`);
     assert.match(res.stdout, /Usage:/);
   }
+});
+
+test('cli package.json and entrypoint remain cleanly globally installable', async () => {
+  const pkg = JSON.parse(await fs.readFile(CLI_PKG, 'utf8'));
+  assert.deepEqual(pkg.dependencies ?? {}, {});
+  assert.equal(pkg.bin?.droidpilot, './bin/droidpilot.js');
+  assert.equal(pkg.bin?.droidc, './bin/droidpilot.js');
+  assert.ok(Array.isArray(pkg.files) && pkg.files.includes('bin/') && pkg.files.includes('src/'));
+
+  const binSource = await fs.readFile(CLI_BIN, 'utf8');
+  assert.ok(binSource.startsWith('#!/usr/bin/env node\n'), 'CLI entrypoint must start with LF #!/usr/bin/env node shebang');
+  assert.equal(binSource.includes('\r'), false, 'CLI entrypoint must use LF line endings');
+  const stat = await fs.stat(CLI_BIN);
+  assert.ok((stat.mode & 0o111) !== 0, 'CLI entrypoint must be executable');
 });
 
 test('buildSmartConnectUrl formats localhost, 0.0.0.0, and wss:// public-url correctly', () => {

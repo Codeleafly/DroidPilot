@@ -22,20 +22,31 @@ Android Phone (APK) ◄──(ws:// or wss://)──► droidc serve (RFC 6455 W
 
 ## Quickstart
 
-### 1. Install or Link the CLI (Node.js >= 20)
+### 1. Install the CLI Globally (Node.js >= 20)
 
-From a cloned repository (or an extracted `droidpilot-cli-v*.tar.gz` release archive; works on Termux, Linux, macOS, and VPS hosts):
+Works natively on Termux, Linux, macOS, and VPS hosts with zero external npm dependencies.
+
+**From a cloned repository:**
 
 ```bash
-cd cli
-npm link
+npm install -g ./cli
 ```
 
-Verify installation:
+**Or directly from a GitHub Release CLI archive** (`droidpilot-cli-v*.tar.gz`):
 
 ```bash
-droidpilot --help
-droidc --version
+npm install -g ./droidpilot-cli-v0.1.0.tar.gz
+```
+
+*(Note: `npm link` inside `cli/` also works for local development. On Termux, `#!/usr/bin/env node` works out of the box via `termux-exec`; if running an older Termux environment without `termux-exec` after a tarball install, run `termux-fix-shebang "$(command -v droidpilot)"`.)*
+
+Verify `droidpilot` and `droidc` work globally from any directory (e.g., `$HOME`):
+
+```bash
+cd ~
+command -v droidpilot droidc
+droidpilot --version
+droidc --help
 ```
 
 ### 2. Start the Daemon (`serve`)

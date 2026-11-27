@@ -8,6 +8,19 @@
     "droidpilot": "./bin/droidpilot.js",
     "droidc": "./bin/droidpilot.js"
   },
+  "files": [
+    "bin/",
+    "src/"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Codeleafly/DroidPilot.git",
+    "directory": "cli"
+  },
+  "homepage": "https://github.com/Codeleafly/DroidPilot#readme",
+  "bugs": {
+    "url": "https://github.com/Codeleafly/DroidPilot/issues"
+  },
   "scripts": {
     "check": "find . -name '*.js' -not -path './node_modules/*' -print0 | xargs -0 -n1 node --check",
     "test": "node --test test/*.test.js"
