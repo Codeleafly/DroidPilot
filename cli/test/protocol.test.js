@@ -264,3 +264,47 @@ test('gesture segments enforce continuation completeness and reject sentinel ids
     (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD,
   );
 });
+
+test('supports swipe holds, pinch/type human flags, combo type step & repeat, and macos handshake', () => {
+  assert.doesNotThrow(() =>
+    validateCommandParams('swipe', { x1: 10, y1: 20, x2: 300, y2: 400, durationMs: 300, holdStartMs: 150, holdEndMs: 100, human: true }),
+  );
+  assert.throws(
+    () => validateCommandParams('swipe', { x1: 10, y1: 20, x2: 300, y2: 400, durationMs: 300, holdStartMs: 30001 }),
+    (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD,
+  );
+  assert.throws(
+    () => validateCommandParams('swipe', { x1: 10, y1: 20, x2: 300, y2: 400, durationMs: 20000, holdStartMs: 25000, holdEndMs: 20000 }),
+    (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD,
+  );
+
+  assert.doesNotThrow(() => validateCommandParams('pinch', { x: 500, y: 500, scale: 1.5, human: true }));
+  assert.doesNotThrow(() => validateCommandParams('type', { text: 'hello', human: true }));
+
+  assert.doesNotThrow(() =>
+    validateCommandParams('combo', {
+      steps: [
+        { type: 'tap', x: 50, y: 60 },
+        { type: 'type', text: 'gg', human: true, submit: true },
+        { type: 'key', key: 'CTRL+W' },
+      ],
+      repeat: 3,
+    }),
+  );
+  assert.throws(
+    () => validateCommandParams('combo', { steps: [{ type: 'type', text: 'abc', mode: 'invalid' }] }),
+    (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD,
+  );
+  assert.throws(
+    () => validateCommandParams('combo', { steps: [{ type: 'wait', durationMs: 100 }], repeat: 21 }),
+    (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD,
+  );
+  assert.throws(
+    () => validateCommandParams('combo', { steps: [{ type: 'wait', durationMs: 20000 }], repeat: 4 }),
+    (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD,
+  );
+
+  assert.doesNotThrow(() =>
+    validateWsMessage({ type: 'auth_response', deviceId: 'mac-mini', hmac: 'b'.repeat(64), platform: 'macos' }),
+  );
+});

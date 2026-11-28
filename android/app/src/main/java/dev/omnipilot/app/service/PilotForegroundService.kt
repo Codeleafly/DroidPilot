@@ -656,7 +656,21 @@ class PilotForegroundService : Service() {
                     val req = CommandValidator.parseSwipe(params)
                     val acc = requireAccessibility()
                     val screen = ScreenCaptureManager.getScreenInfo(this)
-                    val ok = GestureEngine.swipe(acc, req.x1, req.y1, req.x2, req.y2, req.durationMs, screen.width, screen.height, req.human, req.curve, req.jitter)
+                    val ok = GestureEngine.swipe(
+                        service = acc,
+                        x1 = req.x1,
+                        y1 = req.y1,
+                        x2 = req.x2,
+                        y2 = req.y2,
+                        durationMs = req.durationMs,
+                        screenWidth = screen.width,
+                        screenHeight = screen.height,
+                        human = req.human,
+                        curve = req.curve,
+                        jitter = req.jitter,
+                        holdStartMs = req.holdStartMs,
+                        holdEndMs = req.holdEndMs,
+                    )
                     buildJsonObject { put("dispatched", ok) }
                 }
 
@@ -664,7 +678,7 @@ class PilotForegroundService : Service() {
                     val req = CommandValidator.parsePinch(params)
                     val acc = requireAccessibility()
                     val screen = ScreenCaptureManager.getScreenInfo(this)
-                    val ok = GestureEngine.pinch(acc, req.x, req.y, req.scale, req.spread, req.durationMs, screen.width, screen.height)
+                    val ok = GestureEngine.pinch(acc, req.x, req.y, req.scale, req.spread, req.durationMs, screen.width, screen.height, req.human)
                     buildJsonObject { put("dispatched", ok); put("scale", req.scale) }
                 }
 
@@ -730,6 +744,7 @@ class PilotForegroundService : Service() {
                 }
 
                 "combo" -> {
+                    val repeat = CommandValidator.optInt(params, "repeat", 1, 20) ?: 1
                     val items = CommandValidator.parseCombo(params)
                     val screen = ScreenCaptureManager.getScreenInfo(this)
                     val runResult = ComboRunner.execute(
@@ -783,17 +798,19 @@ class PilotForegroundService : Service() {
                                         human = step.human,
                                     )
                                     "swipe" -> GestureEngine.swipe(
-                                        requireAccessibility(),
-                                        step.x1!!,
-                                        step.y1!!,
-                                        step.x2!!,
-                                        step.y2!!,
-                                        step.durationMs ?: 300L,
-                                        screen.width,
-                                        screen.height,
-                                        step.human,
-                                        step.curve,
-                                        step.jitter,
+                                        service = requireAccessibility(),
+                                        x1 = step.x1!!,
+                                        y1 = step.y1!!,
+                                        x2 = step.x2!!,
+                                        y2 = step.y2!!,
+                                        durationMs = step.durationMs ?: 300L,
+                                        screenWidth = screen.width,
+                                        screenHeight = screen.height,
+                                        human = step.human,
+                                        curve = step.curve,
+                                        jitter = step.jitter,
+                                        holdStartMs = step.holdStartMs ?: 0L,
+                                        holdEndMs = step.holdEndMs ?: 0L,
                                     )
                                     "multi_tap" -> GestureEngine.multiTap(
                                         requireAccessibility(),
@@ -816,6 +833,18 @@ class PilotForegroundService : Service() {
                                                 human = step.human,
                                             ),
                                         )
+                                    }
+                                    "type" -> {
+                                        val effMode = (step.mode ?: "auto").lowercase()
+                                        val effDelay = step.delayMs ?: if (effMode == "step") 35L else 0L
+                                        executeType(
+                                            text = step.text!!,
+                                            clear = step.clear,
+                                            submit = step.submit,
+                                            mode = effMode,
+                                            delayMs = effDelay,
+                                            human = step.human,
+                                        ).first
                                     }
                                     "joystick" -> GestureEngine.joystick(
                                         service = requireAccessibility(),
@@ -842,6 +871,7 @@ class PilotForegroundService : Service() {
                     buildJsonObject {
                         put("completedSteps", runResult.completedSteps)
                         put("totalSteps", runResult.totalSteps)
+                        put("repeat", repeat)
                         put("dispatched", runResult.allSucceeded)
                     }
                 }

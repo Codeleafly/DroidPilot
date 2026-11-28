@@ -186,7 +186,7 @@ export const MOUSE_BUTTONS = new Set(['left', 'right', 'middle']);
 export const KEY_ACTIONS = new Set(['press', 'down', 'up']);
 export const SCROLL_DIRECTIONS = new Set(['up', 'down', 'left', 'right']);
 export const TYPE_MODES = new Set(['auto', 'paste', 'step']);
-export const COMBO_STEP_TYPES = new Set(['tap', 'click', 'move', 'scroll', 'swipe', 'multi_tap', 'wait', 'key', 'joystick']);
+export const COMBO_STEP_TYPES = new Set(['tap', 'click', 'move', 'scroll', 'swipe', 'multi_tap', 'wait', 'key', 'joystick', 'type']);
 export const SCREENSHOT_METHODS = new Set(['auto', 'accessibility', 'projection', 'desktop']);
 export const AUDIO_SOURCES = new Set(['internal', 'mic']);
 export const MAX_BINARY_META_BYTES = 1024 * 1024;
@@ -493,9 +493,21 @@ function validateSwipeParams(params, prefix = '') {
   assertInt(params.y1, `${prefix}y1`, 0, 100_000);
   assertInt(params.x2, `${prefix}x2`, 0, 100_000);
   assertInt(params.y2, `${prefix}y2`, 0, 100_000);
+  const durationMs = params.durationMs ?? 300;
+  const holdStartMs = params.holdStartMs ?? 0;
+  const holdEndMs = params.holdEndMs ?? 0;
   if (params.durationMs !== undefined) assertInt(params.durationMs, `${prefix}durationMs`, 1, MAX_GESTURE_DURATION_MS);
+  if (params.holdStartMs !== undefined) assertInt(params.holdStartMs, `${prefix}holdStartMs`, 0, 30_000);
+  if (params.holdEndMs !== undefined) assertInt(params.holdEndMs, `${prefix}holdEndMs`, 0, 30_000);
+  if (holdStartMs + durationMs + holdEndMs > MAX_GESTURE_DURATION_MS) {
+    throw new ProtocolError(
+      ERROR_CODES.ERR_INVALID_PAYLOAD,
+      `${prefix}swipe holdStartMs + durationMs + holdEndMs (${holdStartMs + durationMs + holdEndMs}ms) exceeds ${MAX_GESTURE_DURATION_MS}ms.`,
+    );
+  }
   if (params.curve !== undefined) assertInt(params.curve, `${prefix}curve`, -2_000, 2_000);
   assertHumanJitter(params, prefix);
+  return holdStartMs + durationMs + holdEndMs;
 }
 
 function validateMultiTapParams(params, prefix = '') {
@@ -597,6 +609,33 @@ function validateKeyParams(params, prefix = '') {
   assertOptionalBoolean(params.human, `${prefix}human`);
 }
 
+function validateTypeParams(params, prefix = '') {
+  if (typeof params.text !== 'string') {
+    throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `${prefix ? `${prefix}text` : '"text"'} must be a string.`);
+  }
+  assertOptionalBoolean(params.clear, `${prefix}clear`);
+  assertOptionalBoolean(params.submit, `${prefix}submit`);
+  if (params.mode !== undefined && (typeof params.mode !== 'string' || !TYPE_MODES.has(params.mode))) {
+    throw new ProtocolError(
+      ERROR_CODES.ERR_INVALID_PAYLOAD,
+      `Invalid ${prefix}type mode "${params.mode}". Allowed: ${Array.from(TYPE_MODES).join(', ')}`,
+    );
+  }
+  if (params.delayMs !== undefined) assertInt(params.delayMs, `${prefix}delayMs`, 0, 2_000);
+  assertOptionalBoolean(params.human, `${prefix}human`);
+
+  const mode = params.mode ?? 'auto';
+  const human = Boolean(params.human);
+  const effDelay = params.delayMs !== undefined
+    ? params.delayMs
+    : mode === 'step'
+      ? 35
+      : human && mode !== 'paste'
+        ? 42
+        : 0;
+  return Array.from(params.text).length * effDelay;
+}
+
 /**
  * Validates command name and parameters before sending over WebSocket or IPC.
  */
@@ -648,6 +687,7 @@ export function validateCommandParams(command, params = {}) {
       assertNumber(params.scale, 'scale', 0.05, 20);
       if (params.spread !== undefined) assertInt(params.spread, 'spread', 10, 10_000);
       if (params.durationMs !== undefined) assertInt(params.durationMs, 'durationMs', 10, MAX_GESTURE_DURATION_MS);
+      assertOptionalBoolean(params.human, 'human');
       break;
     }
     case 'gesture': {
@@ -786,6 +826,8 @@ export function validateCommandParams(command, params = {}) {
       if (!hasSteps && !hasBurst) {
         throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'combo requires either "steps" or burst shorthand (x, y, count).');
       }
+      const repeat = params.repeat ?? 1;
+      if (params.repeat !== undefined) assertInt(params.repeat, 'repeat', 1, 20);
 
       if (hasSteps) {
         if (!Array.isArray(params.steps) || params.steps.length === 0 || params.steps.length > MAX_COMBO_STEPS) {
@@ -821,8 +863,7 @@ export function validateCommandParams(command, params = {}) {
               totalDurationMs += step.durationMs ?? 150;
               break;
             case 'swipe':
-              validateSwipeParams(step, prefix);
-              totalDurationMs += step.durationMs ?? 300;
+              totalDurationMs += validateSwipeParams(step, prefix);
               break;
             case 'multi_tap':
               totalDurationMs += validateMultiTapParams(step, prefix);
@@ -834,11 +875,14 @@ export function validateCommandParams(command, params = {}) {
             case 'key':
               validateKeyParams(step, prefix);
               break;
+            case 'type':
+              totalDurationMs += validateTypeParams(step, prefix);
+              break;
             case 'joystick':
               totalDurationMs += validateJoystickParams(step, prefix);
               break;
           }
-          if (totalDurationMs > MAX_GESTURE_DURATION_MS) {
+          if (totalDurationMs * repeat > MAX_GESTURE_DURATION_MS) {
             throw new ProtocolError(
               ERROR_CODES.ERR_INVALID_PAYLOAD,
               `combo total estimated duration exceeds ${MAX_GESTURE_DURATION_MS}ms.`,
@@ -854,7 +898,8 @@ export function validateCommandParams(command, params = {}) {
         if (params.intervalMs !== undefined) assertInt(params.intervalMs, 'intervalMs', 0, 10_000);
         if (params.durationMs !== undefined) assertInt(params.durationMs, 'durationMs', 1, 5_000);
         assertHumanJitter(params);
-        const totalBurstMs = params.count * durationMs + (params.count - 1) * intervalMs;
+        const singleBurstMs = params.count * durationMs + (params.count - 1) * intervalMs;
+        const totalBurstMs = repeat * singleBurstMs + (repeat - 1) * intervalMs;
         if (totalBurstMs > MAX_GESTURE_DURATION_MS) {
           throw new ProtocolError(
             ERROR_CODES.ERR_INVALID_PAYLOAD,
@@ -865,18 +910,7 @@ export function validateCommandParams(command, params = {}) {
       break;
     }
     case 'type': {
-      if (typeof params.text !== 'string') {
-        throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, '"text" must be a string.');
-      }
-      assertOptionalBoolean(params.clear, 'clear');
-      assertOptionalBoolean(params.submit, 'submit');
-      if (params.mode !== undefined && (typeof params.mode !== 'string' || !TYPE_MODES.has(params.mode))) {
-        throw new ProtocolError(
-          ERROR_CODES.ERR_INVALID_PAYLOAD,
-          `Invalid type mode "${params.mode}". Allowed: ${Array.from(TYPE_MODES).join(', ')}`,
-        );
-      }
-      if (params.delayMs !== undefined) assertInt(params.delayMs, 'delayMs', 0, 2_000);
+      validateTypeParams(params);
       break;
     }
     case 'key': {

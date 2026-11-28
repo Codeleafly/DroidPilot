@@ -168,6 +168,9 @@ func ComputeMoveTrajectory(start, end Vec2, curve *int, human bool, width, heigh
 	if rng == nil {
 		rng = rand.New(rand.NewSource(time.Now().UnixNano()))
 	}
+	if steps < 2 {
+		steps = 2
+	}
 	dx := end.X - start.X
 	dy := end.Y - start.Y
 	dist := math.Hypot(dx, dy)
@@ -185,8 +188,10 @@ func ComputeMoveTrajectory(start, end Vec2, curve *int, human bool, width, heigh
 		mag := Clamp(dist*(0.05+rng.Float64()*0.07), 8, 65)
 		curveOffset = sign * mag
 	}
+
+	var out []Vec2
 	if math.Abs(curveOffset) < 0.5 {
-		out := make([]Vec2, 0, steps+1)
+		out = make([]Vec2, 0, steps+4)
 		for i := 0; i <= steps; i++ {
 			t := float64(i) / float64(steps)
 			if human {
@@ -194,16 +199,206 @@ func ComputeMoveTrajectory(start, end Vec2, curve *int, human bool, width, heigh
 			}
 			out = append(out, ClampVec(start.X+dx*t, start.Y+dy*t, width, height))
 		}
+	} else {
+		perpX := -dy / dist
+		perpY := dx / dist
+		tMid := 0.5
+		if human {
+			tMid = 0.42 + rng.Float64()*0.16
+		}
+		ctrl := ClampVec(start.X+dx*tMid+perpX*curveOffset, start.Y+dy*tMid+perpY*curveOffset, width, height)
+		out = SampleQuadraticBezier(start, ctrl, end, steps, width, height, human)
+	}
+
+	if human && len(out) > 2 {
+		// Taper organic micro-tremor so start and target endpoints remain exact.
+		n := len(out)
+		for i := 1; i < n-1; i++ {
+			envelope := math.Sin(math.Pi * float64(i) / float64(n-1))
+			amp := 1.2 * envelope
+			jx := (rng.Float64()*2 - 1) * amp
+			jy := (rng.Float64()*2 - 1) * amp
+			out[i] = ClampVec(out[i].X+jx, out[i].Y+jy, width, height)
+		}
+	}
+
+	if human && dist >= 180 && steps >= 8 {
+		ux := dx / dist
+		uy := dy / dist
+		perpX := -uy
+		perpY := ux
+		overMag := Clamp(dist*0.022+rng.Float64()*4.0, 4.0, 16.0)
+		sideDrift := (rng.Float64()*2 - 1) * 3.0
+		overshoot := ClampVec(end.X+ux*overMag+perpX*sideDrift, end.Y+uy*overMag+perpY*sideDrift, width, height)
+		if math.Hypot(overshoot.X-out[len(out)-1].X, overshoot.Y-out[len(out)-1].Y) >= 1.0 {
+			settleMid := ClampVec((overshoot.X+end.X)/2.0, (overshoot.Y+end.Y)/2.0, width, height)
+			out = append(out, overshoot, settleMid, ClampVec(end.X, end.Y, width, height))
+		}
+	}
+	return out
+}
+
+// ComputeMoveStepDurations returns per-segment durations across intervals summing
+// to totalMs. When human is true, pacing follows a non-uniform ease-in-out
+// acceleration and deceleration curve with subtle organic variance.
+func ComputeMoveStepDurations(intervals, totalMs int, human bool, rng *rand.Rand) []time.Duration {
+	if intervals <= 0 {
+		return nil
+	}
+	out := make([]time.Duration, intervals)
+	if totalMs <= 0 {
 		return out
 	}
-	perpX := -dy / dist
-	perpY := dx / dist
-	tMid := 0.5
-	if human {
-		tMid = 0.42 + rng.Float64()*0.16
+	if !human {
+		base := totalMs / intervals
+		rem := totalMs % intervals
+		for i := 0; i < intervals; i++ {
+			ms := base
+			if i < rem {
+				ms++
+			}
+			out[i] = time.Duration(ms) * time.Millisecond
+		}
+		return out
 	}
-	ctrl := ClampVec(start.X+dx*tMid+perpX*curveOffset, start.Y+dy*tMid+perpY*curveOffset, width, height)
-	return SampleQuadraticBezier(start, ctrl, end, steps, width, height, human)
+	if rng == nil {
+		rng = rand.New(rand.NewSource(time.Now().UnixNano()))
+	}
+	weights := make([]float64, intervals)
+	var sumW float64
+	for i := 0; i < intervals; i++ {
+		u := (float64(i) + 0.5) / float64(intervals)
+		// Slower at acceleration start and target settle, brisker in mid-flight.
+		bellSlow := 1.0 + 0.70*math.Pow(2.0*math.Abs(u-0.5), 1.4)
+		jitter := 0.85 + 0.30*rng.Float64()
+		w := bellSlow * jitter
+		weights[i] = w
+		sumW += w
+	}
+	return allocateWeightedDurations(weights, sumW, totalMs)
+}
+
+// ComputeScrollStepDurations returns per-tick sleep durations across scroll
+// ticks. When human is true, delays increase smoothly along a wheel-inertia
+// deceleration curve; if totalMs <= 0 while human is true, a realistic default
+// total duration is chosen automatically.
+func ComputeScrollStepDurations(intervals, totalMs int, human bool, rng *rand.Rand) []time.Duration {
+	if intervals <= 0 {
+		return nil
+	}
+	if rng == nil {
+		rng = rand.New(rand.NewSource(time.Now().UnixNano()))
+	}
+	if totalMs <= 0 {
+		if !human {
+			return make([]time.Duration, intervals)
+		}
+		totalMs = max(intervals*18, HumanDuration(intervals*32, true, rng))
+	}
+	if !human {
+		base := totalMs / intervals
+		rem := totalMs % intervals
+		out := make([]time.Duration, intervals)
+		for i := 0; i < intervals; i++ {
+			ms := base
+			if i < rem {
+				ms++
+			}
+			out[i] = time.Duration(ms) * time.Millisecond
+		}
+		return out
+	}
+	weights := make([]float64, intervals)
+	var sumW float64
+	for i := 0; i < intervals; i++ {
+		u := float64(i) / float64(max(1, intervals-1))
+		decel := 0.55 + 1.45*math.Pow(u, 1.35)
+		jitter := 0.85 + 0.30*rng.Float64()
+		w := decel * jitter
+		weights[i] = w
+		sumW += w
+	}
+	return allocateWeightedDurations(weights, sumW, totalMs)
+}
+
+func allocateWeightedDurations(weights []float64, sumW float64, totalMs int) []time.Duration {
+	n := len(weights)
+	msVals := make([]int, n)
+	assigned := 0
+	for i, w := range weights {
+		v := int(math.Round((w / sumW) * float64(totalMs)))
+		if totalMs >= n && v < 1 {
+			v = 1
+		}
+		msVals[i] = v
+		assigned += v
+	}
+	diff := totalMs - assigned
+	if diff > 0 {
+		for idx := 0; diff > 0; idx++ {
+			msVals[idx%n]++
+			diff--
+		}
+	} else if diff < 0 {
+		// Trim surplus from largest entries first to keep timings positive.
+		for diff < 0 {
+			bestIdx := 0
+			for i := 1; i < n; i++ {
+				if msVals[i] > msVals[bestIdx] {
+					bestIdx = i
+				}
+			}
+			if msVals[bestIdx] == 0 {
+				break
+			}
+			msVals[bestIdx]--
+			diff++
+		}
+	}
+	out := make([]time.Duration, n)
+	for i, ms := range msVals {
+		out[i] = time.Duration(ms) * time.Millisecond
+	}
+	return out
+}
+
+// ComputeTypeCharDelayMs computes realistic inter-keystroke delay in milliseconds.
+func ComputeTypeCharDelayMs(baseDelayMs int, ch, nextCh rune, human bool, rng *rand.Rand) int {
+	if !human {
+		if baseDelayMs < 0 {
+			return 0
+		}
+		return baseDelayMs
+	}
+	if rng == nil {
+		rng = rand.New(rand.NewSource(time.Now().UnixNano()))
+	}
+	base := baseDelayMs
+	if base <= 0 {
+		base = 42
+	}
+	delay := float64(base) * (0.65 + rng.Float64()*0.75)
+	if ch == nextCh && ch != ' ' && ch != '\t' && ch != '\n' {
+		delay *= 0.72
+	}
+	switch ch {
+	case ' ', '\t':
+		delay += float64(18 + rng.Intn(46))
+	case '.', ',', '!', '?', ';', ':', '\n':
+		delay += float64(28 + rng.Intn(66))
+	}
+	if (nextCh >= 'A' && nextCh <= 'Z') || (nextCh >= '0' && nextCh <= '9') {
+		delay += float64(8 + rng.Intn(22))
+	}
+	out := int(math.Round(delay))
+	if out < 8 {
+		out = 8
+	}
+	capMs := max(1200, base*3)
+	if out > capMs {
+		out = capMs
+	}
+	return out
 }
 
 func BuildWavHeader(pcmDataLen, sampleRate, channels, bitsPerSample int) []byte {

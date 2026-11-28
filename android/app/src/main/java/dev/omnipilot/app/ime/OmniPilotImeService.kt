@@ -22,6 +22,7 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import dev.omnipilot.app.R
+import dev.omnipilot.app.accessibility.GestureEngine
 import dev.omnipilot.app.accessibility.PilotAccessibilityService
 import dev.omnipilot.app.security.PausedByUserException
 import dev.omnipilot.app.security.SafetyGate
@@ -30,7 +31,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
-import kotlin.math.roundToLong
 import kotlin.random.Random
 
 /**
@@ -288,7 +288,7 @@ class OmniPilotImeService : InputMethodService() {
         val normalizedMode = mode.lowercase()
         val typedOk = when {
             text.isEmpty() -> true
-            normalizedMode == "step" || delayMs > 0L -> {
+            normalizedMode == "step" || (normalizedMode != "paste" && (human || delayMs > 0L)) -> {
                 val graphemes = PilotAccessibilityService.splitUnicodeGraphemes(text)
                 var allOk = true
                 for ((idx, ch) in graphemes.withIndex()) {
@@ -301,7 +301,12 @@ class OmniPilotImeService : InputMethodService() {
                         break
                     }
                     if (idx < graphemes.lastIndex) {
-                        val stepDelay = computeStepDelay(delayMs, human)
+                        val stepDelay = GestureEngine.computeHumanTypeStepDelayMs(
+                            baseDelayMs = delayMs,
+                            currentGrapheme = ch,
+                            nextGrapheme = graphemes.getOrNull(idx + 1),
+                            human = human,
+                        )
                         if (stepDelay > 0L && !SafetyGate.awaitDelayUnlessPaused(stepDelay)) {
                             throw PausedByUserException()
                         }
@@ -326,16 +331,6 @@ class OmniPilotImeService : InputMethodService() {
             }
         }
         return true
-    }
-
-    private fun computeStepDelay(baseDelayMs: Long, human: Boolean): Long {
-        if (baseDelayMs <= 0L) {
-            return if (human) Random.nextLong(20L, 60L) else 0L
-        }
-        if (!human) return baseDelayMs.coerceIn(0L, 2_000L)
-        val low = (baseDelayMs * 0.7).roundToLong().coerceAtLeast(10L)
-        val high = (baseDelayMs * 1.4).roundToLong().coerceIn(low, 2_000L)
-        return if (high <= low) low else Random.nextLong(low, high + 1L)
     }
 
     private fun sendPlannedEvents(

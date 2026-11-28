@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Codeleafly/OmniPilot/desktop/internal/auth"
 	"github.com/Codeleafly/OmniPilot/desktop/internal/files"
@@ -36,10 +37,14 @@ func (m *mockSender) SendBinaryPayload(id, kind, mime string, data []byte, sha25
 }
 
 type mockDriver struct {
-	lastKey   string
-	lastClick protocol.ClickParams
-	focusErr  error
-	clipErr   error
+	lastKey    string
+	lastClick  protocol.ClickParams
+	lastSwipe  protocol.SwipeParams
+	typedCalls []protocol.TypeParams
+	tapCount   int
+	blockTapFn func(ctx context.Context) error
+	focusErr   error
+	clipErr    error
 }
 
 func (m *mockDriver) Platform() string      { return "windows" }
@@ -58,18 +63,27 @@ func (m *mockDriver) CaptureScreenshotPNG(ctx context.Context, method string) (p
 func (m *mockDriver) DumpUITree(ctx context.Context, includeAll bool) ([]protocol.UiElementDto, string, error) {
 	return nil, "MockWindow", nil
 }
-func (m *mockDriver) Tap(ctx context.Context, p protocol.TapParams) error       { return nil }
-func (m *mockDriver) Click(ctx context.Context, p protocol.ClickParams) error   { m.lastClick = p; return nil }
-func (m *mockDriver) Move(ctx context.Context, p protocol.MoveParams) error     { return nil }
+func (m *mockDriver) Tap(ctx context.Context, p protocol.TapParams) error {
+	m.tapCount++
+	if m.blockTapFn != nil {
+		return m.blockTapFn(ctx)
+	}
+	return nil
+}
+func (m *mockDriver) Click(ctx context.Context, p protocol.ClickParams) error { m.lastClick = p; return nil }
+func (m *mockDriver) Move(ctx context.Context, p protocol.MoveParams) error   { return nil }
 func (m *mockDriver) Scroll(ctx context.Context, p protocol.ScrollParams) error { return nil }
-func (m *mockDriver) Swipe(ctx context.Context, p protocol.SwipeParams) error   { return nil }
+func (m *mockDriver) Swipe(ctx context.Context, p protocol.SwipeParams) error { m.lastSwipe = p; return nil }
 func (m *mockDriver) Pinch(ctx context.Context, p protocol.PinchParams) error   { return nil }
 func (m *mockDriver) MultiTap(ctx context.Context, p protocol.MultiTapParams) error { return nil }
 func (m *mockDriver) TwoFingerSwipe(ctx context.Context, p protocol.TwoFingerSwipeParams) error { return nil }
 func (m *mockDriver) Rotate(ctx context.Context, p protocol.RotateParams) error { return nil }
 func (m *mockDriver) Joystick(ctx context.Context, p protocol.JoystickParams) error { return nil }
 func (m *mockDriver) Gesture(ctx context.Context, p protocol.GestureParams) error { return nil }
-func (m *mockDriver) TypeText(ctx context.Context, p protocol.TypeParams) error { return nil }
+func (m *mockDriver) TypeText(ctx context.Context, p protocol.TypeParams) error {
+	m.typedCalls = append(m.typedCalls, p)
+	return nil
+}
 func (m *mockDriver) KeyCombo(ctx context.Context, p protocol.KeyParams) error  { m.lastKey = p.Key; return nil }
 func (m *mockDriver) Launch(ctx context.Context, p protocol.LaunchParams) (string, error) { return p.App, nil }
 func (m *mockDriver) OpenURL(ctx context.Context, url string) error             { return nil }
@@ -183,5 +197,69 @@ func TestDispatcherSafetyPauseShellAndRouting(t *testing.T) {
 	disp.Handle(context.Background(), s11, "11", "files.write", json.RawMessage(fmt.Sprintf(`{"path":"note.txt","sha256":%q}`, upperSha)), payload)
 	if !s11.ok {
 		t.Fatalf("expected case-insensitive sha256 match on files.write, got err=%+v", s11.errDto)
+	}
+}
+
+func TestDispatcherComboTypeRepeatSwipeHoldAndMidPause(t *testing.T) {
+	fb, err := files.NewBridge(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate := safety.NewGate(false, false)
+	drv := &mockDriver{}
+	disp := &Dispatcher{Driver: drv, Gate: gate, Files: fb, DeviceName: "TestPC"}
+
+	s1 := &mockSender{}
+	disp.Handle(context.Background(), s1, "c1", "combo", json.RawMessage(`{"steps":[{"type":"tap","x":50,"y":60},{"type":"type","text":"gg","human":true,"submit":true},{"type":"key","key":"ctrl+w"}],"repeat":3}`), nil)
+	if !s1.ok {
+		t.Fatalf("combo steps with type+repeat failed: %+v", s1.errDto)
+	}
+	if len(drv.typedCalls) != 3 || !drv.typedCalls[0].Human || !drv.typedCalls[0].Submit || drv.tapCount != 3 || drv.lastKey != "CTRL+W" {
+		t.Fatalf("unexpected combo step execution: typed=%+v tapCount=%d lastKey=%q", drv.typedCalls, drv.tapCount, drv.lastKey)
+	}
+	mRes, _ := json.Marshal(s1.data)
+	if !strings.Contains(string(mRes), `"completedSteps":9`) || !strings.Contains(string(mRes), `"repeat":3`) {
+		t.Fatalf("expected completedSteps=9 and repeat=3, got %s", mRes)
+	}
+
+	drv.tapCount = 0
+	s2 := &mockSender{}
+	disp.Handle(context.Background(), s2, "c2", "combo", json.RawMessage(`{"x":10,"y":20,"count":2,"intervalMs":1,"repeat":2}`), nil)
+	if !s2.ok || drv.tapCount != 4 {
+		t.Fatalf("expected burst 2x2=4 taps, got ok=%v tapCount=%d err=%+v", s2.ok, drv.tapCount, s2.errDto)
+	}
+
+	s3 := &mockSender{}
+	disp.Handle(context.Background(), s3, "c3", "swipe", json.RawMessage(`{"x1":10,"y1":20,"x2":100,"y2":200,"durationMs":250,"holdStartMs":150,"holdEndMs":100,"human":true}`), nil)
+	if !s3.ok || drv.lastSwipe.HoldStartMs != 150 || drv.lastSwipe.HoldEndMs != 100 || !drv.lastSwipe.Human {
+		t.Fatalf("expected swipe hold params passed to driver, got %+v ok=%v err=%+v", drv.lastSwipe, s3.ok, s3.errDto)
+	}
+
+	// Verify mid-command pause cancels command ctx immediately and maps to ERR_PAUSED_BY_USER.
+	started := make(chan struct{})
+	drv.blockTapFn = func(ctx context.Context) error {
+		close(started)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Second):
+			return nil
+		}
+	}
+	s4 := &mockSender{}
+	done := make(chan struct{})
+	go func() {
+		disp.Handle(context.Background(), s4, "c4", "tap", json.RawMessage(`{"x":10,"y":20}`), nil)
+		close(done)
+	}()
+	<-started
+	gate.SetPaused(true)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("expected mid-command pause to abort Handle quickly")
+	}
+	if s4.ok || s4.errDto == nil || s4.errDto.Code != protocol.ErrPausedByUser {
+		t.Fatalf("expected ERR_PAUSED_BY_USER on mid-command pause, got ok=%v err=%+v", s4.ok, s4.errDto)
 	}
 }

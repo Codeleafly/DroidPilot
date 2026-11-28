@@ -639,4 +639,111 @@ class GamingInputAndComboTest {
         )
         assertEquals(4, planned.size)
     }
+
+    @Test
+    fun humanPinchSwipeHoldsTypeCadenceAndComboTypeRepeat_workCleanly() = runTest {
+        val pinchHuman = GestureEngine.computePinchStrokes(
+            centerX = 540,
+            centerY = 1200,
+            scale = 1.6,
+            spread = 300,
+            durationMs = 350L,
+            human = true,
+            screenWidth = 1080,
+            screenHeight = 2400,
+            random = Random(42),
+        )
+        assertEquals(2, pinchHuman.size)
+        assertTrue(pinchHuman.all { it.isQuadraticControl && it.smooth && it.points.size == 3 })
+        assertTrue(pinchHuman.all { s -> s.points.all { it.x in 0f..1079f && it.y in 0f..2399f } })
+        assertTrue(pinchHuman[0].startMs != pinchHuman[1].startMs)
+
+        val segsBoth = GestureEngine.buildSwipeSegments(
+            x1 = 200,
+            y1 = 1500,
+            x2 = 800,
+            y2 = 600,
+            durationMs = 280L,
+            holdStartMs = 150L,
+            holdEndMs = 100L,
+            human = true,
+            screenWidth = 1080,
+            screenHeight = 2400,
+            random = Random(11),
+        )
+        assertEquals(3, segsBoth.size)
+        assertEquals("drag_start", segsBoth[0][0].id)
+        assertTrue(segsBoth[0][0].willContinue)
+        assertEquals("drag_start", segsBoth[1][0].continuesFrom)
+        assertEquals("drag_move", segsBoth[1][0].id)
+        assertTrue(segsBoth[1][0].willContinue)
+        assertEquals("drag_move", segsBoth[2][0].continuesFrom)
+        assertFalse(segsBoth[2][0].willContinue)
+
+        val dispatched = mutableListOf<List<GestureEngine.PreparedStroke>>()
+        val adapter = object : GestureEngine.GestureSegmentAdapter {
+            override val supportsContinue: Boolean = true
+            override suspend fun dispatchSegment(
+                strokes: List<GestureEngine.PreparedStroke>,
+                screenWidth: Int,
+                screenHeight: Int,
+            ): Boolean {
+                dispatched.add(strokes)
+                return true
+            }
+
+            override suspend fun releaseActiveContinuations(
+                activeKeys: List<Pair<String, Vec2>>,
+                screenWidth: Int,
+                screenHeight: Int,
+            ) = Unit
+        }
+        val ok = GestureEngine.dispatchSegmentsWithAdapter(
+            adapter = adapter,
+            segments = segsBoth,
+            screenWidth = 1080,
+            screenHeight = 2400,
+            isPaused = { false },
+        )
+        assertTrue(ok)
+        assertEquals(3, dispatched.size)
+        assertEquals("id:drag_start", dispatched[0][0].key)
+        assertEquals("id:drag_start", dispatched[1][0].continuesKey)
+        assertEquals("id:drag_move", dispatched[1][0].key)
+        assertEquals("id:drag_move", dispatched[2][0].continuesKey)
+
+        // Human keystroke cadence helper
+        assertEquals(0L, GestureEngine.computeHumanTypeStepDelayMs(0L, "a", "b", human = false))
+        assertEquals(25L, GestureEngine.computeHumanTypeStepDelayMs(25L, "a", "b", human = false))
+        val spacePause = GestureEngine.computeHumanTypeStepDelayMs(40L, " ", "W", human = true, random = Random(9))
+        val plainDelay = GestureEngine.computeHumanTypeStepDelayMs(40L, "o", "r", human = true, random = Random(9))
+        assertTrue(spacePause > plainDelay)
+        val repDelay = GestureEngine.computeHumanTypeStepDelayMs(60L, "l", "l", human = true, random = Random(5))
+        val diffDelay = GestureEngine.computeHumanTypeStepDelayMs(60L, "l", "o", human = true, random = Random(5))
+        assertTrue(repDelay < diffDelay)
+
+        // Combo with type step + repeat=3 executes cleanly and stops if paused
+        val repeatedCombo = ComboPlanner.planSteps(
+            steps = listOf(
+                ComboStepSpec(type = "tap", x = 100, y = 200),
+                ComboStepSpec(type = "type", text = "hi", human = true, submit = true),
+            ),
+            repeat = 3,
+        )
+        assertEquals(6, repeatedCombo.size)
+        val seenTypes = mutableListOf<String>()
+        val runRes = ComboRunner.execute(
+            items = repeatedCombo,
+            isPausedFlow = MutableStateFlow(false),
+            executor = object : ComboStepExecutor {
+                override suspend fun executeStep(step: ComboStepSpec): Boolean {
+                    seenTypes.add(step.type)
+                    return true
+                }
+            },
+        )
+        assertTrue(runRes.allSucceeded)
+        assertEquals(6, runRes.completedSteps)
+        assertEquals(listOf("tap", "type", "tap", "type", "tap", "type"), seenTypes)
+    }
 }

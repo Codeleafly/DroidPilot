@@ -94,4 +94,33 @@ func TestParseAdvancedInputs(t *testing.T) {
 	if _, err := ParseCombo(json.RawMessage(`{"x":10,"y":20,"count":50,"durationMs":1000,"intervalMs":500}`)); !errors.Is(err, CauseInvalidPayload) {
 		t.Fatalf("expected combo burst duration overflow error, got %v", err)
 	}
+
+	sw, err := ParseSwipe(json.RawMessage(`{"x1":10,"y1":20,"x2":200,"y2":300,"durationMs":300,"holdStartMs":150,"holdEndMs":100,"human":true}`))
+	if err != nil || sw.HoldStartMs != 150 || sw.HoldEndMs != 100 || !sw.Human {
+		t.Fatalf("unexpected swipe hold parse: %+v err=%v", sw, err)
+	}
+	if _, err := ParseSwipe(json.RawMessage(`{"x1":10,"y1":20,"x2":200,"y2":300,"durationMs":20000,"holdStartMs":25000,"holdEndMs":20000}`)); !errors.Is(err, CauseInvalidPayload) {
+		t.Fatalf("expected swipe hold sum overflow error, got %v", err)
+	}
+
+	pi, err := ParsePinch(json.RawMessage(`{"x":200,"y":300,"scale":1.5,"human":true}`))
+	if err != nil || !pi.Human {
+		t.Fatalf("expected pinch human=true, got %+v err=%v", pi, err)
+	}
+
+	ty, err := ParseType(json.RawMessage(`{"text":"hello","human":true}`))
+	if err != nil || !ty.Human || ty.Mode != "auto" {
+		t.Fatalf("expected type human=true auto mode, got %+v err=%v", ty, err)
+	}
+
+	cmb, err := ParseCombo(json.RawMessage(`{"steps":[{"type":"tap","x":10,"y":20},{"type":"type","text":"hi","human":true,"submit":true},{"type":"wait","durationMs":100}],"repeat":3}`))
+	if err != nil || cmb.Repeat == nil || *cmb.Repeat != 3 || len(cmb.Steps) != 3 {
+		t.Fatalf("unexpected combo type/repeat parse: %+v err=%v", cmb, err)
+	}
+	if _, err := ParseCombo(json.RawMessage(`{"steps":[{"type":"wait","durationMs":100}],"repeat":21}`)); !errors.Is(err, CauseInvalidPayload) {
+		t.Fatalf("expected combo repeat > 20 error, got %v", err)
+	}
+	if _, err := ParseCombo(json.RawMessage(`{"steps":[{"type":"wait","durationMs":20000}],"repeat":4}`)); !errors.Is(err, CauseInvalidPayload) {
+		t.Fatalf("expected combo repeated duration overflow error, got %v", err)
+	}
 }

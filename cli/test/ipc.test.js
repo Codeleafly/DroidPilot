@@ -561,3 +561,62 @@ test('rejects inconsistent binary totalChunks and unwritable socket writes immed
   assert.equal(offlineRes.ok, false);
   assert.equal(offlineRes.error.code, ERROR_CODES.ERR_DEVICE_OFFLINE);
 });
+
+test('authenticates macos platform session and routes drag, type --human, pinch --human, and combo --repeat', async (t) => {
+  const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'omnipilot-macos-e2e-'));
+  const stateDir = path.join(workDir, '.state');
+  t.after(async () => {
+    await fs.rm(workDir, { recursive: true, force: true });
+  });
+
+  const daemon = await startDaemonInstance({
+    host: '127.0.0.1',
+    port: 0,
+    stateDir,
+    heartbeatIntervalMs: 0,
+  });
+  t.after(async () => {
+    await daemon.stop('test_cleanup');
+  });
+
+  const recorded = [];
+  const macClient = await connectMockClient(daemon.smartUrl, {
+    deviceId: 'macbook-pro',
+    platform: 'macos',
+    osVersion: 'macOS 15.3.1',
+    sdkInt: null,
+    handler: async ({ msg, sendText }) => {
+      recorded.push({ command: msg.command, params: msg.params });
+      sendText({ type: 'cmd_response', id: msg.id, ok: true, data: { platform: 'macos', command: msg.command } });
+    },
+  });
+  t.after(() => macClient.close());
+
+  const runCliCmd = async (args) => {
+    const { stdout } = await execFileAsync(process.execPath, [CLI_BIN, ...args], {
+      cwd: workDir,
+      env: { ...process.env, OMNIPILOT_HOME: stateDir },
+    });
+    return JSON.parse(stdout);
+  };
+
+  const dragRes = await runCliCmd(['drag', '--target', 'macos', '--x1', '100', '--y1', '200', '--x2', '400', '--y2', '500', '--human', '--json']);
+  assert.equal(dragRes.ok, true);
+  assert.equal(recorded[0].command, 'swipe');
+  assert.equal(recorded[0].params.holdStartMs, 150);
+  assert.equal(recorded[0].params.holdEndMs, 100);
+  assert.equal(recorded[0].params.human, true);
+
+  await runCliCmd(['type', '--target', 'macbook-pro', '--text', 'hi mac', '--human', '--json']);
+  assert.equal(recorded[1].command, 'type');
+  assert.equal(recorded[1].params.human, true);
+
+  await runCliCmd(['pinch', '--target', 'macos', '--x', '500', '--y', '400', '--scale', '1.5', '--human', '--json']);
+  assert.equal(recorded[2].command, 'pinch');
+  assert.equal(recorded[2].params.human, true);
+
+  await runCliCmd(['combo', '--target', 'macos', '--steps', '[{"type":"type","text":"ok","human":true},{"type":"wait","durationMs":10}]', '--repeat', '2', '--json']);
+  assert.equal(recorded[3].command, 'combo');
+  assert.equal(recorded[3].params.repeat, 2);
+  assert.equal(recorded[3].params.steps[0].type, 'type');
+});

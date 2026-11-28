@@ -32,8 +32,6 @@ import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
-import kotlin.math.roundToLong
-import kotlin.random.Random
 
 sealed class KeyFallbackResult {
     data class Executed(val performed: Boolean) : KeyFallbackResult()
@@ -446,15 +444,24 @@ class PilotAccessibilityService : AccessibilityService() {
                 }
             }
             else -> {
-                val payloadText = basePrefix + text
-                withContext(Dispatchers.Main) {
-                    val setOk = setNodeText(initialTarget, payloadText)
-                    if (setOk) {
-                        true
-                    } else if (text.isEmpty()) {
-                        clear && clearOk
-                    } else {
-                        pasteIntoNode(initialTarget, text)
+                if (text.isNotEmpty() && (human || delayMs > 0L)) {
+                    typeStepwise(
+                        basePrefix = basePrefix,
+                        text = text,
+                        delayMs = delayMs.coerceIn(0L, 2_000L),
+                        human = human,
+                    )
+                } else {
+                    val payloadText = basePrefix + text
+                    withContext(Dispatchers.Main) {
+                        val setOk = setNodeText(initialTarget, payloadText)
+                        if (setOk) {
+                            true
+                        } else if (text.isEmpty()) {
+                            clear && clearOk
+                        } else {
+                            pasteIntoNode(initialTarget, text)
+                        }
                     }
                 }
             }
@@ -507,16 +514,12 @@ class PilotAccessibilityService : AccessibilityService() {
             }
             if (!stepOk) return false
             if (idx < chunks.lastIndex) {
-                val effDelay = when {
-                    delayMs <= 0L && human -> Random.nextLong(20L, 60L)
-                    delayMs <= 0L -> 0L
-                    !human -> delayMs
-                    else -> {
-                        val low = (delayMs * 0.7).roundToLong().coerceAtLeast(10L)
-                        val high = (delayMs * 1.4).roundToLong().coerceIn(low, 2_000L)
-                        if (high <= low) low else Random.nextLong(low, high + 1L)
-                    }
-                }
+                val effDelay = GestureEngine.computeHumanTypeStepDelayMs(
+                    baseDelayMs = delayMs,
+                    currentGrapheme = ch,
+                    nextGrapheme = chunks[idx + 1],
+                    human = human,
+                )
                 if (effDelay > 0L) {
                     val keepGoing = SafetyGate.awaitDelayUnlessPaused(effDelay)
                     if (!keepGoing) throw PausedByUserException()

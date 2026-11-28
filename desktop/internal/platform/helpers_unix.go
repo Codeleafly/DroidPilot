@@ -40,20 +40,6 @@ func absInt(v int) int {
 	return v
 }
 
-func sleepCtx(ctx context.Context, d time.Duration) error {
-	if d <= 0 {
-		return ctx.Err()
-	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
-}
-
 func clampScreenBounds(s protocol.ScreenInfo) (int, int) {
 	return max(1, s.Width), max(1, s.Height)
 }
@@ -102,36 +88,6 @@ func rotateToGesture(p protocol.RotateParams) protocol.GestureParams {
 	}
 	return protocol.GestureParams{
 		Strokes: []protocol.GestureStroke{{Points: wps, DurationMs: p.DurationMs, Smooth: true}},
-	}
-}
-
-func planJoystick(p protocol.JoystickParams, w, h int) (human.Vec2, []human.Vec2, int) {
-	start := human.ClampVec(float64(p.X), float64(p.Y), w, h)
-	moveMs := 120
-	if p.MoveMs != nil {
-		moveMs = *p.MoveMs
-	}
-	switch {
-	case p.Angle != nil && p.Distance != nil:
-		rad := (*p.Angle) * math.Pi / 180.0
-		target := human.ClampVec(
-			float64(p.X)+float64(*p.Distance)*math.Cos(rad),
-			float64(p.Y)-float64(*p.Distance)*math.Sin(rad),
-			w, h,
-		)
-		return start, []human.Vec2{target}, moveMs
-	case p.Dx != nil && p.Dy != nil:
-		target := human.ClampVec(float64(p.X+*p.Dx), float64(p.Y+*p.Dy), w, h)
-		return start, []human.Vec2{target}, moveMs
-	default:
-		pts := make([]human.Vec2, 0, len(p.Waypoints))
-		for _, wp := range p.Waypoints {
-			pts = append(pts, human.ClampVec(wp[0], wp[1], w, h))
-		}
-		if len(pts) == 0 {
-			pts = []human.Vec2{start}
-		}
-		return start, pts, moveMs
 	}
 }
 

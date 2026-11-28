@@ -70,6 +70,8 @@ data class ValidatedSwipe(
     val x2: Int,
     val y2: Int,
     val durationMs: Long,
+    val holdStartMs: Long = 0L,
+    val holdEndMs: Long = 0L,
     val human: Boolean,
     val curve: Int?,
     val jitter: Int?,
@@ -81,6 +83,7 @@ data class ValidatedPinch(
     val scale: Double,
     val spread: Int,
     val durationMs: Long,
+    val human: Boolean = false,
 )
 
 data class ValidatedMultiTap(
@@ -342,10 +345,15 @@ object CommandValidator {
         val x2 = requireInt(params, "x2", 0, 100_000)
         val y2 = requireInt(params, "y2", 0, 100_000)
         val durationMs = optLong(params, "durationMs", 1L, GestureEngine.MAX_STROKE_DURATION_MS) ?: 300L
+        val holdStartMs = optLong(params, "holdStartMs", 0L, 30_000L) ?: 0L
+        val holdEndMs = optLong(params, "holdEndMs", 0L, 30_000L) ?: 0L
+        require(holdStartMs + durationMs + holdEndMs <= GestureEngine.MAX_STROKE_DURATION_MS) {
+            "swipe holdStartMs + durationMs + holdEndMs exceeds ${GestureEngine.MAX_STROKE_DURATION_MS}ms."
+        }
         val human = optBoolean(params, "human", false)
         val curve = optInt(params, "curve", -2_000, 2_000)
         val jitter = optInt(params, "jitter", 0, 200)
-        return ValidatedSwipe(x1, y1, x2, y2, durationMs, human, curve, jitter)
+        return ValidatedSwipe(x1, y1, x2, y2, durationMs, holdStartMs, holdEndMs, human, curve, jitter)
     }
 
     fun parsePinch(params: JsonObject): ValidatedPinch {
@@ -354,7 +362,8 @@ object CommandValidator {
         val scale = requireDouble(params, "scale", 0.05, 20.0)
         val spread = optInt(params, "spread", 10, 10_000) ?: 250
         val durationMs = optLong(params, "durationMs", 10L, GestureEngine.MAX_STROKE_DURATION_MS) ?: 350L
-        return ValidatedPinch(x, y, scale, spread, durationMs)
+        val human = optBoolean(params, "human", false)
+        return ValidatedPinch(x, y, scale, spread, durationMs, human)
     }
 
     fun parseMultiTap(params: JsonObject): ValidatedMultiTap {
@@ -460,9 +469,10 @@ object CommandValidator {
         require((stepsJson != null) xor hasBurstField) {
             "combo requires either 'steps' or burst shorthand (x, y, count), and not both."
         }
+        val repeat = optInt(params, "repeat", 1, 20) ?: 1
         return if (stepsJson != null) {
             val steps = ProtocolJson.json.decodeFromJsonElement<List<ComboStepSpec>>(stepsJson)
-            ComboPlanner.planSteps(steps)
+            ComboPlanner.planSteps(steps, repeat)
         } else {
             val x = requireInt(params, "x", 0, 100_000)
             val y = requireInt(params, "y", 0, 100_000)
@@ -471,7 +481,7 @@ object CommandValidator {
             val durationMs = optLong(params, "durationMs", 1L, 5_000L) ?: 30L
             val jitter = optInt(params, "jitter", 0, 200)
             val human = optBoolean(params, "human", false)
-            ComboPlanner.planBurst(x, y, count, intervalMs, durationMs, jitter, human)
+            ComboPlanner.planBurst(x, y, count, intervalMs, durationMs, jitter, human, repeat)
         }
     }
 

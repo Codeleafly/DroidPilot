@@ -65,4 +65,9 @@ func TestDarwinHelpersAndParsers(t *testing.T) {
 	if !ok || m.PID != 612 {
 		t.Fatalf("expected AppName fallback matchWindow, got ok=%v %+v", ok, m)
 	}
+
+	drv := NewDriver()
+	if drv.Platform() != "macos" {
+		t.Fatalf("expected macOS platform handshake string 'macos', got %q", drv.Platform())
+	}
 }

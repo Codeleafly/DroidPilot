@@ -1020,11 +1020,11 @@ func (d *LinuxDriver) moveAbsolute(ctx context.Context, pt human.Vec2) error {
 	return exec.CommandContext(ctx, "xdotool", "mousemove", "--sync", strconv.Itoa(x), strconv.Itoa(y)).Run()
 }
 
-func (d *LinuxDriver) movePath(ctx context.Context, pts []human.Vec2, totalMs int) error {
+func (d *LinuxDriver) movePath(ctx context.Context, pts []human.Vec2, stepDurs []time.Duration) error {
 	if len(pts) == 0 {
 		return nil
 	}
-	if len(pts) == 1 || totalMs <= 0 {
+	if len(pts) == 1 || len(stepDurs) == 0 {
 		return d.moveAbsolute(ctx, pts[len(pts)-1])
 	}
 
@@ -1035,12 +1035,11 @@ func (d *LinuxDriver) movePath(ctx context.Context, pts []human.Vec2, totalMs in
 
 	if !useY && useX {
 		// Batch smooth cursor path into a single xdotool stdin stream
-		stepSec := float64(totalMs) / 1000.0 / float64(len(pts))
 		var script strings.Builder
 		for i, pt := range pts {
 			fmt.Fprintf(&script, "mousemove %d %d\n", int(math.Round(pt.X)), int(math.Round(pt.Y)))
-			if i < len(pts)-1 && stepSec > 0.001 {
-				fmt.Fprintf(&script, "sleep %.4f\n", stepSec)
+			if i < len(pts)-1 && i < len(stepDurs) && stepDurs[i] >= time.Millisecond {
+				fmt.Fprintf(&script, "sleep %.4f\n", stepDurs[i].Seconds())
 			}
 		}
 		cmd := exec.CommandContext(ctx, "xdotool", "-")
@@ -1051,7 +1050,6 @@ func (d *LinuxDriver) movePath(ctx context.Context, pts []human.Vec2, totalMs in
 		return nil
 	}
 
-	stepDur := time.Duration(totalMs) * time.Millisecond / time.Duration(len(pts))
 	for i, pt := range pts {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -1059,8 +1057,8 @@ func (d *LinuxDriver) movePath(ctx context.Context, pts []human.Vec2, totalMs in
 		if err := d.moveAbsolute(ctx, pt); err != nil {
 			return err
 		}
-		if i < len(pts)-1 {
-			if err := sleepCtx(ctx, stepDur); err != nil {
+		if i < len(pts)-1 && i < len(stepDurs) && stepDurs[i] > 0 {
+			if err := sleepCtx(ctx, stepDurs[i]); err != nil {
 				return err
 			}
 		}
@@ -1141,13 +1139,15 @@ func (d *LinuxDriver) Click(ctx context.Context, p protocol.ClickParams) error {
 	dur := human.HumanDuration(p.DurationMs, p.Human, d.rng)
 	start := d.currentCursorPos(target)
 	var movePts []human.Vec2
+	var moveDurs []time.Duration
 	if p.Human {
 		movePts = human.ComputeMoveTrajectory(start, target, nil, true, w, h, 12, d.rng)
+		moveDurs = human.ComputeMoveStepDurations(len(movePts)-1, min(140, max(40, dur)), true, d.rng)
 	}
 	d.mu.Unlock()
 
 	if len(movePts) > 1 {
-		if err := d.movePath(ctx, movePts, min(140, max(40, dur))); err != nil {
+		if err := d.movePath(ctx, movePts, moveDurs); err != nil {
 			return err
 		}
 	} else if err := d.moveAbsolute(ctx, target); err != nil {
@@ -1191,14 +1191,23 @@ func (d *LinuxDriver) Move(ctx context.Context, p protocol.MoveParams) error {
 	}
 	start := d.currentCursorPos(fallbackStart)
 	path, dur := planMovePath(start, p, w, h, d.rng)
+	stepDurs := human.ComputeMoveStepDurations(max(0, len(path)-1), dur, p.Human, d.rng)
 	d.mu.Unlock()
 
-	return d.movePath(ctx, path, dur)
+	return d.movePath(ctx, path, stepDurs)
 }
 
 func (d *LinuxDriver) Scroll(ctx context.Context, p protocol.ScrollParams) error {
 	if p.X != nil && p.Y != nil {
-		if err := d.moveAbsolute(ctx, human.Vec2{X: float64(*p.X), Y: float64(*p.Y)}); err != nil {
+		s, _ := d.GetScreenInfo()
+		w, h := clampScreenBounds(s)
+		if s.Width <= 0 || s.Height <= 0 {
+			w, h = 100_000, 100_000
+		}
+		d.mu.Lock()
+		target := human.JitterPoint(float64(*p.X), float64(*p.Y), human.EffectiveJitter(p.Human, 0, 4), w, h, d.rng)
+		d.mu.Unlock()
+		if err := d.moveAbsolute(ctx, target); err != nil {
 			return err
 		}
 	}
@@ -1230,15 +1239,50 @@ func (d *LinuxDriver) Scroll(ctx context.Context, p protocol.ScrollParams) error
 		return err
 	}
 
-	if useY && !useX {
-		// ydotool v1.x: positive y scrolls up, positive x scrolls right
-		cmd := exec.CommandContext(ctx, "ydotool", ydotoolScrollArgs(dx, dy)...)
-		return cmd.Run()
+	var stepDurs []time.Duration
+	if steps > 1 && (p.DurationMs > 0 || p.Human) {
+		d.mu.Lock()
+		dur := 0
+		if p.DurationMs > 0 {
+			dur = human.HumanDuration(p.DurationMs, p.Human, d.rng)
+		}
+		stepDurs = human.ComputeScrollStepDurations(steps-1, dur, p.Human, d.rng)
+		d.mu.Unlock()
 	}
 
-	delayMs := 0
-	if p.DurationMs > 0 && steps > 1 {
-		delayMs = p.DurationMs / steps
+	if useY && !useX {
+		if len(stepDurs) == 0 {
+			// ydotool v1.x: positive y scrolls up, positive x scrolls right
+			cmd := exec.CommandContext(ctx, "ydotool", ydotoolScrollArgs(dx, dy)...)
+			return cmd.Run()
+		}
+		remY, remX := dy, dx
+		for i := 0; i < steps; i++ {
+			stepX, stepY := 0, 0
+			if remY < 0 {
+				stepY = -1
+				remY++
+			} else if remY > 0 {
+				stepY = 1
+				remY--
+			}
+			if remX < 0 {
+				stepX = -1
+				remX++
+			} else if remX > 0 {
+				stepX = 1
+				remX--
+			}
+			if rerr := exec.CommandContext(ctx, "ydotool", ydotoolScrollArgs(stepX, stepY)...).Run(); rerr != nil {
+				return rerr
+			}
+			if i < len(stepDurs) && stepDurs[i] > 0 {
+				if serr := sleepCtx(ctx, stepDurs[i]); serr != nil {
+					return serr
+				}
+			}
+		}
+		return nil
 	}
 
 	var script strings.Builder
@@ -1264,8 +1308,8 @@ func (d *LinuxDriver) Scroll(ctx context.Context, p protocol.ScrollParams) error
 			}
 			fmt.Fprintf(&script, "click %d\n", btn)
 		}
-		if delayMs > 0 && i < steps-1 {
-			fmt.Fprintf(&script, "sleep %.4f\n", float64(delayMs)/1000.0)
+		if i < len(stepDurs) && stepDurs[i] >= time.Millisecond {
+			fmt.Fprintf(&script, "sleep %.4f\n", stepDurs[i].Seconds())
 		}
 	}
 	cmd := exec.CommandContext(ctx, "xdotool", "-")
@@ -1286,6 +1330,14 @@ func (d *LinuxDriver) Swipe(ctx context.Context, p protocol.SwipeParams) error {
 
 	d.mu.Lock()
 	pts, dur := planSwipePath(p, w, h, d.rng)
+	stepDurs := human.ComputeMoveStepDurations(max(0, len(pts)-2), dur, p.Human, d.rng)
+	var holdStartMs, holdEndMs int
+	if p.HoldStartMs > 0 {
+		holdStartMs = human.HumanDuration(p.HoldStartMs, p.Human, d.rng)
+	}
+	if p.HoldEndMs > 0 {
+		holdEndMs = human.HumanDuration(p.HoldEndMs, p.Human, d.rng)
+	}
 	d.mu.Unlock()
 
 	if err := d.moveAbsolute(ctx, pts[0]); err != nil {
@@ -1295,11 +1347,32 @@ func (d *LinuxDriver) Swipe(ctx context.Context, p protocol.SwipeParams) error {
 		return err
 	}
 	defer func() { _ = d.mouseButtonAction(context.Background(), "left", false) }()
-	return d.movePath(ctx, pts[1:], dur)
+	if holdStartMs > 0 {
+		if err := sleepCtx(ctx, time.Duration(holdStartMs)*time.Millisecond); err != nil {
+			return err
+		}
+	}
+	if err := d.movePath(ctx, pts[1:], stepDurs); err != nil {
+		return err
+	}
+	if holdEndMs > 0 {
+		return sleepCtx(ctx, time.Duration(holdEndMs)*time.Millisecond)
+	}
+	return nil
 }
 
 func (d *LinuxDriver) Pinch(ctx context.Context, p protocol.PinchParams) error {
-	if err := d.moveAbsolute(ctx, human.Vec2{X: float64(p.X), Y: float64(p.Y)}); err != nil {
+	s, _ := d.GetScreenInfo()
+	w, h := clampScreenBounds(s)
+	if s.Width <= 0 || s.Height <= 0 {
+		w, h = 100_000, 100_000
+	}
+	d.mu.Lock()
+	target := human.JitterPoint(float64(p.X), float64(p.Y), human.EffectiveJitter(p.Human, 0, 4), w, h, d.rng)
+	dur := human.HumanDuration(p.DurationMs, p.Human, d.rng)
+	d.mu.Unlock()
+
+	if err := d.moveAbsolute(ctx, target); err != nil {
 		return err
 	}
 	ticks := int(math.Round(math.Abs(p.Scale-1.0) * 4))
@@ -1319,7 +1392,7 @@ func (d *LinuxDriver) Pinch(ctx context.Context, p protocol.PinchParams) error {
 	defer func() {
 		_ = d.KeyCombo(context.Background(), protocol.KeyParams{Key: "CTRL", Keys: []string{"CTRL"}, Action: "up", Repeat: 1})
 	}()
-	return d.Scroll(ctx, protocol.ScrollParams{Direction: dir, Amount: ticks, DurationMs: p.DurationMs})
+	return d.Scroll(ctx, protocol.ScrollParams{Direction: dir, Amount: ticks, DurationMs: dur, Human: p.Human})
 }
 
 func (d *LinuxDriver) MultiTap(ctx context.Context, p protocol.MultiTapParams) error {
@@ -1356,19 +1429,98 @@ func (d *LinuxDriver) Joystick(ctx context.Context, p protocol.JoystickParams) e
 	if s.Width <= 0 || s.Height <= 0 {
 		w, h = 100_000, 100_000
 	}
-	start, pts, moveMs := planJoystick(p, w, h)
-	if err := d.moveAbsolute(ctx, start); err != nil {
-		return err
-	}
-	if err := d.mouseButtonAction(ctx, "left", true); err != nil {
-		return err
-	}
-	defer func() { _ = d.mouseButtonAction(context.Background(), "left", false) }()
+	d.mu.Lock()
+	start, pts, moveMs := planJoystickTrajectory(p, w, h, d.rng)
+	stepDurs := human.ComputeMoveStepDurations(len(pts), moveMs, p.Human, d.rng)
+	btnRng := rand.New(rand.NewSource(d.rng.Int63()))
+	d.mu.Unlock()
 
-	if err := d.movePath(ctx, pts, moveMs); err != nil {
+	var (
+		cursorMu  sync.Mutex
+		curPos    = start
+		stickHeld bool
+	)
+	defer func() {
+		cursorMu.Lock()
+		if stickHeld {
+			_ = d.mouseButtonAction(context.Background(), "left", false)
+			stickHeld = false
+		}
+		cursorMu.Unlock()
+	}()
+
+	stickFn := func(stickCtx context.Context) error {
+		cursorMu.Lock()
+		if err := d.moveAbsolute(stickCtx, start); err != nil {
+			cursorMu.Unlock()
+			return err
+		}
+		if err := d.mouseButtonAction(stickCtx, "left", true); err != nil {
+			cursorMu.Unlock()
+			return err
+		}
+		stickHeld = true
+		curPos = start
+		cursorMu.Unlock()
+
+		for i, pt := range pts {
+			if i < len(stepDurs) && stepDurs[i] > 0 {
+				if err := sleepCtx(stickCtx, stepDurs[i]); err != nil {
+					return err
+				}
+			}
+			cursorMu.Lock()
+			if stickCtx.Err() == nil && stickHeld {
+				if err := d.moveAbsolute(stickCtx, pt); err != nil {
+					cursorMu.Unlock()
+					return err
+				}
+				curPos = pt
+			}
+			cursorMu.Unlock()
+		}
+		if err := sleepCtx(stickCtx, time.Duration(p.HoldMs)*time.Millisecond); err != nil {
+			return err
+		}
+		cursorMu.Lock()
+		if stickHeld {
+			_ = d.mouseButtonAction(context.Background(), "left", false)
+			stickHeld = false
+		}
+		cursorMu.Unlock()
+		return nil
+	}
+
+	buttonFn := func(btnCtx context.Context, _ int, bx, by, durMs int) error {
+		cursorMu.Lock()
+		defer cursorMu.Unlock()
+		if btnCtx.Err() != nil {
+			return btnCtx.Err()
+		}
+		wasHeld := stickHeld
+		if wasHeld {
+			_ = d.mouseButtonAction(context.Background(), "left", false)
+			stickHeld = false
+		}
+		if err := d.moveAbsolute(btnCtx, human.Vec2{X: float64(bx), Y: float64(by)}); err != nil {
+			return err
+		}
+		if err := d.mouseButtonAction(btnCtx, "left", true); err != nil {
+			return err
+		}
+		err := sleepCtx(btnCtx, time.Duration(min(durMs, 80))*time.Millisecond)
+		_ = d.mouseButtonAction(context.Background(), "left", false)
+		if wasHeld && btnCtx.Err() == nil {
+			if d.moveAbsolute(context.Background(), curPos) == nil {
+				if d.mouseButtonAction(context.Background(), "left", true) == nil {
+					stickHeld = true
+				}
+			}
+		}
 		return err
 	}
-	return sleepCtx(ctx, time.Duration(p.HoldMs)*time.Millisecond)
+
+	return runJoystickWithButtons(ctx, p.Buttons, p.Human, w, h, btnRng, stickFn, buttonFn)
 }
 
 func (d *LinuxDriver) Gesture(ctx context.Context, p protocol.GestureParams) error {
@@ -1381,6 +1533,9 @@ func (d *LinuxDriver) Gesture(ctx context.Context, p protocol.GestureParams) err
 	if !ok {
 		return nil
 	}
+	d.mu.Lock()
+	stepDurs := human.ComputeMoveStepDurations(max(0, len(pts)-2), durMs, false, d.rng)
+	d.mu.Unlock()
 	if err := d.moveAbsolute(ctx, pts[0]); err != nil {
 		return err
 	}
@@ -1388,7 +1543,55 @@ func (d *LinuxDriver) Gesture(ctx context.Context, p protocol.GestureParams) err
 		return err
 	}
 	defer func() { _ = d.mouseButtonAction(context.Background(), "left", false) }()
-	return d.movePath(ctx, pts[1:], durMs)
+	return d.movePath(ctx, pts[1:], stepDurs)
+}
+
+func (d *LinuxDriver) typeSingleText(ctx context.Context, sess linuxDisplaySession, text string, delay int) error {
+	if sess == linuxSessionWayland {
+		if hasAnyTool("wtype") {
+			args := []string{}
+			if delay > 0 {
+				args = append(args, "-d", strconv.Itoa(delay))
+			}
+			args = append(args, "--", text)
+			if err := exec.CommandContext(ctx, "wtype", args...).Run(); err == nil {
+				return nil
+			}
+		}
+		if hasAnyTool("ydotool") {
+			args := []string{"type"}
+			if delay > 0 {
+				args = append(args, "--key-delay", strconv.Itoa(delay))
+			}
+			args = append(args, "--", text)
+			if err := exec.CommandContext(ctx, "ydotool", args...).Run(); err == nil {
+				return nil
+			}
+		}
+	}
+	if os.Getenv("DISPLAY") != "" && hasAnyTool("xdotool") {
+		args := []string{"type", "--clearmodifiers"}
+		if delay > 0 {
+			args = append(args, "--delay", strconv.Itoa(delay))
+		}
+		args = append(args, "--", text)
+		cmd := exec.CommandContext(ctx, "xdotool", args...)
+		if out, cerr := cmd.CombinedOutput(); cerr != nil {
+			return fmt.Errorf("xdotool type failed: %w (%s)", cerr, strings.TrimSpace(string(out)))
+		}
+		return nil
+	}
+	if hasAnyTool("ydotool") {
+		args := []string{"type"}
+		if delay > 0 {
+			args = append(args, "--key-delay", strconv.Itoa(delay))
+		}
+		args = append(args, "--", text)
+		if err := exec.CommandContext(ctx, "ydotool", args...).Run(); err == nil {
+			return nil
+		}
+	}
+	return errors.New("no text typing backend available (install xdotool for X11 or wtype/ydotool for Wayland)")
 }
 
 func (d *LinuxDriver) TypeText(ctx context.Context, p protocol.TypeParams) error {
@@ -1412,47 +1615,37 @@ func (d *LinuxDriver) TypeText(ctx context.Context, p protocol.TypeParams) error
 			return err
 		}
 	} else if p.Text != "" {
-		delay := p.DelayMs
-		if p.Mode != "step" && delay == 0 {
-			delay = 12
-		}
-		typed := false
-		if sess == linuxSessionWayland {
-			if hasAnyTool("wtype") {
-				args := []string{}
-				if delay > 0 {
-					args = append(args, "-d", strconv.Itoa(delay))
+		if p.Human {
+			d.mu.Lock()
+			typeRng := rand.New(rand.NewSource(d.rng.Int63()))
+			d.mu.Unlock()
+			runes := []rune(p.Text)
+			for i, r := range runes {
+				if ctx.Err() != nil {
+					return ctx.Err()
 				}
-				args = append(args, "--", p.Text)
-				if err := exec.CommandContext(ctx, "wtype", args...).Run(); err == nil {
-					typed = true
+				t0 := time.Now()
+				if err := d.typeSingleText(ctx, sess, string(r), 0); err != nil {
+					return err
 				}
-			}
-			if !typed && hasAnyTool("ydotool") {
-				args := []string{"type"}
-				if delay > 0 {
-					args = append(args, "--key-delay", strconv.Itoa(delay))
-				}
-				args = append(args, "--", p.Text)
-				if err := exec.CommandContext(ctx, "ydotool", args...).Run(); err == nil {
-					typed = true
+				if i < len(runes)-1 {
+					targetMs := human.ComputeTypeCharDelayMs(p.DelayMs, r, runes[i+1], true, typeRng)
+					rem := time.Duration(targetMs)*time.Millisecond - time.Since(t0)
+					if rem > 0 {
+						if err := sleepCtx(ctx, rem); err != nil {
+							return err
+						}
+					}
 				}
 			}
-		}
-		if !typed && os.Getenv("DISPLAY") != "" && hasAnyTool("xdotool") {
-			cmd := exec.CommandContext(ctx, "xdotool", "type", "--clearmodifiers", "--delay", strconv.Itoa(delay), "--", p.Text)
-			if out, cerr := cmd.CombinedOutput(); cerr != nil {
-				return fmt.Errorf("xdotool type failed: %w (%s)", cerr, strings.TrimSpace(string(out)))
+		} else {
+			delay := p.DelayMs
+			if p.Mode != "step" && delay == 0 {
+				delay = 12
 			}
-			typed = true
-		}
-		if !typed && hasAnyTool("ydotool") {
-			if err := exec.CommandContext(ctx, "ydotool", "type", "--key-delay", strconv.Itoa(delay), "--", p.Text).Run(); err == nil {
-				typed = true
+			if err := d.typeSingleText(ctx, sess, p.Text, delay); err != nil {
+				return err
 			}
-		}
-		if !typed {
-			return errors.New("no text typing backend available (install xdotool for X11 or wtype/ydotool for Wayland)")
 		}
 	}
 

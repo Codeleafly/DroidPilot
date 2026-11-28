@@ -15,7 +15,7 @@ type DarwinNoCgoDriver struct{}
 
 func NewDriver() Driver { return &DarwinNoCgoDriver{} }
 
-func (d *DarwinNoCgoDriver) Platform() string      { return "darwin" }
+func (d *DarwinNoCgoDriver) Platform() string      { return "macos" }
 func (d *DarwinNoCgoDriver) OsVersion() string     { return macOSVersion() }
 func (d *DarwinNoCgoDriver) Capabilities() []string { return desktopCapabilities() }
 func (d *DarwinNoCgoDriver) Permissions(shellAllowed bool) protocol.PermissionsState {

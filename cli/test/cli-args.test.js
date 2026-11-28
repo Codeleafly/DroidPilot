@@ -243,6 +243,49 @@ test('validates CLI arguments, negative numeric flags, and emits structured --js
     );
     assert.equal(badGestureBadStartMs.code, 2);
     assert.equal(JSON.parse(badGestureBadStartMs.stdout).error.code, ERROR_CODES.ERR_INVALID_PAYLOAD);
+
+    const dragHelpMissing = await runCli(['drag', '--x1', '10', '--json'], { OMNIPILOT_HOME: emptyHome });
+    assert.equal(dragHelpMissing.code, 2);
+    assert.equal(JSON.parse(dragHelpMissing.stdout).error.code, ERROR_CODES.ERR_INVALID_PAYLOAD);
+
+    const dragValid = await runCli(['drag', '--x1', '10', '--y1', '20', '--x2', '300', '--y2', '400', '--human', '--json'], {
+      OMNIPILOT_HOME: emptyHome,
+    });
+    assert.equal(dragValid.code, 1);
+    assert.equal(JSON.parse(dragValid.stdout).error.code, ERROR_CODES.ERR_DAEMON_NOT_RUNNING);
+
+    const badSwipeHold = await runCli(
+      ['swipe', '--x1', '10', '--y1', '20', '--x2', '100', '--y2', '200', '--hold-start-ms', '35000', '--json'],
+      { OMNIPILOT_HOME: emptyHome },
+    );
+    assert.equal(badSwipeHold.code, 2);
+    assert.equal(JSON.parse(badSwipeHold.stdout).error.code, ERROR_CODES.ERR_INVALID_PAYLOAD);
+
+    const humanTypeValid = await runCli(['type', '--text', 'hello world', '--human', '--json'], {
+      OMNIPILOT_HOME: emptyHome,
+    });
+    assert.equal(humanTypeValid.code, 1);
+    assert.equal(JSON.parse(humanTypeValid.stdout).error.code, ERROR_CODES.ERR_DAEMON_NOT_RUNNING);
+
+    const humanPinchValid = await runCli(['pinch', '--x', '500', '--y', '500', '--scale', '1.4', '--human', '--json'], {
+      OMNIPILOT_HOME: emptyHome,
+    });
+    assert.equal(humanPinchValid.code, 1);
+    assert.equal(JSON.parse(humanPinchValid.stdout).error.code, ERROR_CODES.ERR_DAEMON_NOT_RUNNING);
+
+    const comboTypeRepeatValid = await runCli(
+      ['combo', '--steps', '[{"type":"tap","x":10,"y":20},{"type":"type","text":"gg","human":true},{"type":"key","key":"ENTER"}]', '--repeat', '3', '--json'],
+      { OMNIPILOT_HOME: emptyHome },
+    );
+    assert.equal(comboTypeRepeatValid.code, 1);
+    assert.equal(JSON.parse(comboTypeRepeatValid.stdout).error.code, ERROR_CODES.ERR_DAEMON_NOT_RUNNING);
+
+    const badComboRepeat = await runCli(
+      ['combo', '--x', '10', '--y', '20', '--count', '2', '--repeat', '21', '--json'],
+      { OMNIPILOT_HOME: emptyHome },
+    );
+    assert.equal(badComboRepeat.code, 2);
+    assert.equal(JSON.parse(badComboRepeat.stdout).error.code, ERROR_CODES.ERR_INVALID_PAYLOAD);
   } finally {
     await fs.rm(emptyHome, { recursive: true, force: true });
   }

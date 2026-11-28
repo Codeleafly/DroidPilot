@@ -57,16 +57,17 @@ Pointer, Touch & Gaming Input:
   move               Smooth Bezier pointer movement (--x --y | --waypoints)
   scroll             Scroll wheel / viewport (--direction up|down|left|right | --dx --dy)
   long-press         Long-press at (x, y) (supports --human, --jitter)
-  swipe              Swipe/drag between (x1, y1) and (x2, y2) (--human, --curve, --jitter)
-  pinch              2-finger pinch/zoom centered at (x, y)
+  swipe              Swipe/drag between (x1, y1) and (x2, y2) (--human, --curve, --hold-start-ms, --hold-end-ms)
+  drag               Drag & drop alias for swipe with precision start/end holds
+  pinch              2-finger pinch/zoom centered at (x, y) (--human)
   gesture            Multi-stroke / chained multi-segment gesture JSON (--strokes | --segments)
   multi-tap          Simultaneous 2..10 finger taps (--points | --point)
   joystick           Virtual thumbstick move + hold with concurrent action buttons
   two-finger-swipe   Parallel 2-finger swipe for camera/map/system gestures
   rotate             2-finger simultaneous rotational arc around (x, y)
-  combo              Choreographed input sequence or burst (--steps | --x --y --count)
+  combo              Choreographed input sequence or burst (--steps | --x --y --count, --repeat 1..20)
   rapid-tap          High-speed burst tap/click shorthand
-  type               Type text into focused input (--mode auto|paste|step, --delay-ms)
+  type               Type text into focused input (--mode auto|paste|step, --delay-ms, --human)
   key                Send keyboard key or combo (HOME, BACK, UP, F5, CTRL+W, ALT+TAB, ...)
   hotkey             Send keyboard combination shorthand (--keys CTRL+SHIFT+T)
 
@@ -101,7 +102,8 @@ const COMMANDS = {
   move: (args) => runMoveCommand(args),
   scroll: (args) => runScrollCommand(args),
   'long-press': (args) => runTapCommand(args, { isLongPress: true }),
-  swipe: (args) => runSwipeCommand(args),
+  swipe: (args) => runSwipeCommand(args, { isDrag: false }),
+  drag: (args) => runSwipeCommand(args, { isDrag: true }),
   pinch: (args) => runPinchCommand(args),
   gesture: (args) => runGestureCommand(args),
   'multi-tap': (args) => runMultiTapCommand(args),
@@ -150,7 +152,7 @@ function wantsJsonFlag(argv) {
     '--action', '--repeat', '--button', '--clicks', '--direction', '--amount',
     '--package', '--component', '--app', '--args', '--url', '--path', '--out', '--in',
     '--id', '--title', '--pid', '--cmd', '--cwd', '--shell',
-    '--jitter', '--curve', '--points', '--point', '--stagger-ms',
+    '--jitter', '--curve', '--points', '--point', '--stagger-ms', '--hold-start-ms', '--hold-end-ms',
     '--angle', '--distance', '--dx', '--dy', '--waypoints', '--move-ms', '--hold-ms', '--buttons',
     '--spacing', '--radius', '--start-angle', '--count', '--interval-ms', '--duration-ms',
     '--steps', '--mode', '--delay-ms',

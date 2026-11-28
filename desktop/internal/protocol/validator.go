@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -181,14 +182,16 @@ type ScrollParams struct {
 }
 
 type SwipeParams struct {
-	X1         int  `json:"x1"`
-	Y1         int  `json:"y1"`
-	X2         int  `json:"x2"`
-	Y2         int  `json:"y2"`
-	DurationMs int  `json:"durationMs"`
-	Curve      *int `json:"curve,omitempty"`
-	Human      bool `json:"human"`
-	Jitter     int  `json:"jitter"`
+	X1          int  `json:"x1"`
+	Y1          int  `json:"y1"`
+	X2          int  `json:"x2"`
+	Y2          int  `json:"y2"`
+	DurationMs  int  `json:"durationMs"`
+	HoldStartMs int  `json:"holdStartMs"`
+	HoldEndMs   int  `json:"holdEndMs"`
+	Curve       *int `json:"curve,omitempty"`
+	Human       bool `json:"human"`
+	Jitter      int  `json:"jitter"`
 }
 
 type PinchParams struct {
@@ -197,6 +200,7 @@ type PinchParams struct {
 	Scale      float64 `json:"scale"`
 	Spread     int     `json:"spread"`
 	DurationMs int     `json:"durationMs"`
+	Human      bool    `json:"human"`
 }
 
 type MultiTapParams struct {
@@ -270,34 +274,41 @@ type GestureParams struct {
 }
 
 type ComboStep struct {
-	Type       string           `json:"type"`
-	X          *int             `json:"x,omitempty"`
-	Y          *int             `json:"y,omitempty"`
-	X1         *int             `json:"x1,omitempty"`
-	Y1         *int             `json:"y1,omitempty"`
-	X2         *int             `json:"x2,omitempty"`
-	Y2         *int             `json:"y2,omitempty"`
-	Button     string           `json:"button,omitempty"`
-	Clicks     *int             `json:"clicks,omitempty"`
-	Waypoints  [][2]float64     `json:"waypoints,omitempty"`
-	Direction  string           `json:"direction,omitempty"`
-	Amount     *int             `json:"amount,omitempty"`
-	Dx         *int             `json:"dx,omitempty"`
-	Dy         *int             `json:"dy,omitempty"`
-	DurationMs *int             `json:"durationMs,omitempty"`
-	Curve      *int             `json:"curve,omitempty"`
-	Human      bool             `json:"human"`
-	Jitter     *int             `json:"jitter,omitempty"`
-	Points     [][2]float64     `json:"points,omitempty"`
-	StaggerMs  int              `json:"staggerMs"`
-	Key        string           `json:"key,omitempty"`
-	Action     string           `json:"action,omitempty"`
-	Repeat     *int             `json:"repeat,omitempty"`
-	Angle      *float64         `json:"angle,omitempty"`
-	Distance   *int             `json:"distance,omitempty"`
-	MoveMs     *int             `json:"moveMs,omitempty"`
-	HoldMs     *int             `json:"holdMs,omitempty"`
-	Buttons    []JoystickButton `json:"buttons,omitempty"`
+	Type        string           `json:"type"`
+	X           *int             `json:"x,omitempty"`
+	Y           *int             `json:"y,omitempty"`
+	X1          *int             `json:"x1,omitempty"`
+	Y1          *int             `json:"y1,omitempty"`
+	X2          *int             `json:"x2,omitempty"`
+	Y2          *int             `json:"y2,omitempty"`
+	Button      string           `json:"button,omitempty"`
+	Clicks      *int             `json:"clicks,omitempty"`
+	Waypoints   [][2]float64     `json:"waypoints,omitempty"`
+	Direction   string           `json:"direction,omitempty"`
+	Amount      *int             `json:"amount,omitempty"`
+	Dx          *int             `json:"dx,omitempty"`
+	Dy          *int             `json:"dy,omitempty"`
+	DurationMs  *int             `json:"durationMs,omitempty"`
+	HoldStartMs *int             `json:"holdStartMs,omitempty"`
+	HoldEndMs   *int             `json:"holdEndMs,omitempty"`
+	Curve       *int             `json:"curve,omitempty"`
+	Human       bool             `json:"human"`
+	Jitter      *int             `json:"jitter,omitempty"`
+	Points      [][2]float64     `json:"points,omitempty"`
+	StaggerMs   int              `json:"staggerMs"`
+	Key         string           `json:"key,omitempty"`
+	Action      string           `json:"action,omitempty"`
+	Repeat      *int             `json:"repeat,omitempty"`
+	Text        string           `json:"text,omitempty"`
+	Clear       bool             `json:"clear,omitempty"`
+	Submit      bool             `json:"submit,omitempty"`
+	Mode        string           `json:"mode,omitempty"`
+	DelayMs     *int             `json:"delayMs,omitempty"`
+	Angle       *float64         `json:"angle,omitempty"`
+	Distance    *int             `json:"distance,omitempty"`
+	MoveMs      *int             `json:"moveMs,omitempty"`
+	HoldMs      *int             `json:"holdMs,omitempty"`
+	Buttons     []JoystickButton `json:"buttons,omitempty"`
 }
 
 type ComboParams struct {
@@ -310,6 +321,7 @@ type ComboParams struct {
 	DurationMs *int              `json:"durationMs,omitempty"`
 	Jitter     *int              `json:"jitter,omitempty"`
 	Human      bool              `json:"human"`
+	Repeat     *int              `json:"repeat,omitempty"`
 }
 
 type TypeParams struct {
@@ -318,6 +330,7 @@ type TypeParams struct {
 	Submit  bool   `json:"submit"`
 	Mode    string `json:"mode"`
 	DelayMs int    `json:"delayMs"`
+	Human   bool   `json:"human"`
 }
 
 type KeyParams struct {
@@ -584,6 +597,15 @@ func ParseSwipe(raw json.RawMessage) (SwipeParams, error) {
 	}
 	if p.DurationMs < 1 || p.DurationMs > MaxDurationMs {
 		return SwipeParams{}, invalidPayload("durationMs out of range")
+	}
+	if p.HoldStartMs < 0 || p.HoldStartMs > 30_000 {
+		return SwipeParams{}, invalidPayload("holdStartMs out of range")
+	}
+	if p.HoldEndMs < 0 || p.HoldEndMs > 30_000 {
+		return SwipeParams{}, invalidPayload("holdEndMs out of range")
+	}
+	if p.HoldStartMs+p.DurationMs+p.HoldEndMs > MaxDurationMs {
+		return SwipeParams{}, invalidPayload("swipe holdStartMs+durationMs+holdEndMs exceeds %dms", MaxDurationMs)
 	}
 	if p.Curve != nil && (*p.Curve < -2000 || *p.Curve > 2000) {
 		return SwipeParams{}, invalidPayload("curve out of range")
@@ -989,6 +1011,14 @@ func ParseCombo(raw json.RawMessage) (ComboParams, error) {
 	if err := decodeRaw(raw, &p); err != nil {
 		return ComboParams{}, err
 	}
+	repeat := 1
+	if p.Repeat != nil {
+		if *p.Repeat < 1 || *p.Repeat > 20 {
+			return ComboParams{}, invalidPayload("combo repeat must be in 1..20")
+		}
+		repeat = *p.Repeat
+	}
+	p.Repeat = &repeat
 	hasSteps := hasJSONKey(m, "steps") || len(p.Steps) > 0
 	hasBurst := p.X != nil || p.Y != nil || p.Count != nil
 	if hasSteps == hasBurst {
@@ -1031,7 +1061,7 @@ func ParseCombo(raw json.RawMessage) (ComboParams, error) {
 				if err != nil {
 					return ComboParams{}, invalidPayload("steps[%d]: %v", i, err)
 				}
-				totalDurationMs += sw.DurationMs
+				totalDurationMs += sw.HoldStartMs + sw.DurationMs + sw.HoldEndMs
 			case "multi_tap":
 				mt, err := ParseMultiTap(rawStep)
 				if err != nil {
@@ -1056,6 +1086,18 @@ func ParseCombo(raw json.RawMessage) (ComboParams, error) {
 				if _, err := ParseKey(rawStep); err != nil {
 					return ComboParams{}, invalidPayload("steps[%d]: %v", i, err)
 				}
+			case "type":
+				tp, err := ParseType(rawStep)
+				if err != nil {
+					return ComboParams{}, invalidPayload("steps[%d]: %v", i, err)
+				}
+				effDelay := tp.DelayMs
+				if tp.Mode != "paste" && tp.Human && effDelay == 0 {
+					effDelay = 42
+				}
+				if tp.Mode != "paste" && effDelay > 0 {
+					totalDurationMs += utf8.RuneCountInString(tp.Text) * effDelay
+				}
 			case "wait":
 				if _, err := requireKeys(rawStep, "durationMs"); err != nil {
 					return ComboParams{}, invalidPayload("steps[%d]: %v", i, err)
@@ -1070,6 +1112,9 @@ func ParseCombo(raw json.RawMessage) (ComboParams, error) {
 			if totalDurationMs > MaxDurationMs {
 				return ComboParams{}, invalidPayload("combo total estimated duration exceeds %dms", MaxDurationMs)
 			}
+		}
+		if totalDurationMs*repeat > MaxDurationMs {
+			return ComboParams{}, invalidPayload("combo total repeated duration (%dms) exceeds %dms", totalDurationMs*repeat, MaxDurationMs)
 		}
 		p.RawSteps = append([]json.RawMessage(nil), rawHolder.Steps...)
 		return p, nil
@@ -1103,7 +1148,8 @@ func ParseCombo(raw json.RawMessage) (ComboParams, error) {
 	if p.Jitter != nil && (*p.Jitter < 0 || *p.Jitter > 200) {
 		return ComboParams{}, invalidPayload("jitter must be in 0..200")
 	}
-	totalBurstMs := *p.Count*durMs + (*p.Count-1)*intervalMs
+	singleBurstMs := *p.Count*durMs + (*p.Count-1)*intervalMs
+	totalBurstMs := singleBurstMs*repeat + (repeat-1)*intervalMs
 	if totalBurstMs > MaxDurationMs {
 		return ComboParams{}, invalidPayload("combo burst total duration (%dms) exceeds %dms", totalBurstMs, MaxDurationMs)
 	}

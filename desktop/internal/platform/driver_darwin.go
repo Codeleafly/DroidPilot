@@ -40,7 +40,7 @@ func NewDriver() Driver {
 	}
 }
 
-func (d *DarwinDriver) Platform() string      { return "darwin" }
+func (d *DarwinDriver) Platform() string      { return "macos" }
 func (d *DarwinDriver) OsVersion() string     { return macOSVersion() }
 func (d *DarwinDriver) Capabilities() []string { return desktopCapabilities() }
 
@@ -175,14 +175,13 @@ func moveMacAbsolute(pt human.Vec2, draggedBtn int) error {
 	return nil
 }
 
-func moveMacPath(ctx context.Context, pts []human.Vec2, totalMs int, draggedBtn int) error {
+func moveMacPath(ctx context.Context, pts []human.Vec2, stepDurs []time.Duration, draggedBtn int) error {
 	if len(pts) == 0 {
 		return nil
 	}
-	if len(pts) == 1 || totalMs <= 0 {
+	if len(pts) == 1 || len(stepDurs) == 0 {
 		return moveMacAbsolute(pts[len(pts)-1], draggedBtn)
 	}
-	stepDur := time.Duration(totalMs) * time.Millisecond / time.Duration(len(pts))
 	for i, pt := range pts {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -190,8 +189,8 @@ func moveMacPath(ctx context.Context, pts []human.Vec2, totalMs int, draggedBtn 
 		if err := moveMacAbsolute(pt, draggedBtn); err != nil {
 			return err
 		}
-		if i < len(pts)-1 {
-			if err := sleepCtx(ctx, stepDur); err != nil {
+		if i < len(pts)-1 && i < len(stepDurs) && stepDurs[i] > 0 {
+			if err := sleepCtx(ctx, stepDurs[i]); err != nil {
 				return err
 			}
 		}
@@ -235,13 +234,15 @@ func (d *DarwinDriver) Click(ctx context.Context, p protocol.ClickParams) error 
 	dur := human.HumanDuration(p.DurationMs, p.Human, d.rng)
 	start := currentMacCursorPos(target)
 	var movePts []human.Vec2
+	var moveDurs []time.Duration
 	if p.Human {
 		movePts = human.ComputeMoveTrajectory(start, target, nil, true, w, h, 12, d.rng)
+		moveDurs = human.ComputeMoveStepDurations(len(movePts)-1, min(140, max(40, dur)), true, d.rng)
 	}
 	d.mu.Unlock()
 
 	if len(movePts) > 1 {
-		if err := moveMacPath(ctx, movePts, min(140, max(40, dur)), 0); err != nil {
+		if err := moveMacPath(ctx, movePts, moveDurs, 0); err != nil {
 			return err
 		}
 	} else if err := moveMacAbsolute(target, 0); err != nil {
@@ -287,14 +288,23 @@ func (d *DarwinDriver) Move(ctx context.Context, p protocol.MoveParams) error {
 	}
 	start := currentMacCursorPos(fallbackStart)
 	path, dur := planMovePath(start, p, w, h, d.rng)
+	stepDurs := human.ComputeMoveStepDurations(max(0, len(path)-1), dur, p.Human, d.rng)
 	d.mu.Unlock()
 
-	return moveMacPath(ctx, path, dur, 0)
+	return moveMacPath(ctx, path, stepDurs, 0)
 }
 
 func (d *DarwinDriver) Scroll(ctx context.Context, p protocol.ScrollParams) error {
 	if p.X != nil && p.Y != nil {
-		if err := moveMacAbsolute(human.Vec2{X: float64(*p.X), Y: float64(*p.Y)}, 0); err != nil {
+		s, _ := d.GetScreenInfo()
+		w, h := clampScreenBounds(s)
+		if s.Width <= 0 || s.Height <= 0 {
+			w, h = 100_000, 100_000
+		}
+		d.mu.Lock()
+		target := human.JitterPoint(float64(*p.X), float64(*p.Y), human.EffectiveJitter(p.Human, 0, 4), w, h, d.rng)
+		d.mu.Unlock()
+		if err := moveMacAbsolute(target, 0); err != nil {
 			return err
 		}
 	}
@@ -320,9 +330,15 @@ func (d *DarwinDriver) Scroll(ctx context.Context, p protocol.ScrollParams) erro
 	if steps == 0 {
 		return nil
 	}
-	sleepPerTick := time.Duration(0)
-	if p.DurationMs > 0 && steps > 1 {
-		sleepPerTick = time.Duration(p.DurationMs) * time.Millisecond / time.Duration(steps)
+	var stepDurs []time.Duration
+	if steps > 1 && (p.DurationMs > 0 || p.Human) {
+		d.mu.Lock()
+		dur := 0
+		if p.DurationMs > 0 {
+			dur = human.HumanDuration(p.DurationMs, p.Human, d.rng)
+		}
+		stepDurs = human.ComputeScrollStepDurations(steps-1, dur, p.Human, d.rng)
+		d.mu.Unlock()
 	}
 
 	remY, remX := dy, dx
@@ -349,8 +365,8 @@ func (d *DarwinDriver) Scroll(ctx context.Context, p protocol.ScrollParams) erro
 		if C.omni_darwin_scroll(C.int(wy), C.int(wx)) == 0 {
 			return errors.New("CGEventCreateScrollWheelEvent failed")
 		}
-		if sleepPerTick > 0 && i < steps-1 {
-			if err := sleepCtx(ctx, sleepPerTick); err != nil {
+		if i < len(stepDurs) && stepDurs[i] > 0 {
+			if err := sleepCtx(ctx, stepDurs[i]); err != nil {
 				return err
 			}
 		}
@@ -367,6 +383,14 @@ func (d *DarwinDriver) Swipe(ctx context.Context, p protocol.SwipeParams) error 
 
 	d.mu.Lock()
 	pts, dur := planSwipePath(p, w, h, d.rng)
+	stepDurs := human.ComputeMoveStepDurations(max(0, len(pts)-2), dur, p.Human, d.rng)
+	var holdStartMs, holdEndMs int
+	if p.HoldStartMs > 0 {
+		holdStartMs = human.HumanDuration(p.HoldStartMs, p.Human, d.rng)
+	}
+	if p.HoldEndMs > 0 {
+		holdEndMs = human.HumanDuration(p.HoldEndMs, p.Human, d.rng)
+	}
 	d.mu.Unlock()
 
 	if err := moveMacAbsolute(pts[0], 0); err != nil {
@@ -379,11 +403,32 @@ func (d *DarwinDriver) Swipe(ctx context.Context, p protocol.SwipeParams) error 
 	defer func() {
 		C.omni_darwin_mouse_button(C.double(last.X), C.double(last.Y), 1, 0, 1)
 	}()
-	return moveMacPath(ctx, pts[1:], dur, 1)
+	if holdStartMs > 0 {
+		if err := sleepCtx(ctx, time.Duration(holdStartMs)*time.Millisecond); err != nil {
+			return err
+		}
+	}
+	if err := moveMacPath(ctx, pts[1:], stepDurs, 1); err != nil {
+		return err
+	}
+	if holdEndMs > 0 {
+		return sleepCtx(ctx, time.Duration(holdEndMs)*time.Millisecond)
+	}
+	return nil
 }
 
 func (d *DarwinDriver) Pinch(ctx context.Context, p protocol.PinchParams) error {
-	if err := moveMacAbsolute(human.Vec2{X: float64(p.X), Y: float64(p.Y)}, 0); err != nil {
+	s, _ := d.GetScreenInfo()
+	w, h := clampScreenBounds(s)
+	if s.Width <= 0 || s.Height <= 0 {
+		w, h = 100_000, 100_000
+	}
+	d.mu.Lock()
+	target := human.JitterPoint(float64(p.X), float64(p.Y), human.EffectiveJitter(p.Human, 0, 4), w, h, d.rng)
+	dur := human.HumanDuration(p.DurationMs, p.Human, d.rng)
+	d.mu.Unlock()
+
+	if err := moveMacAbsolute(target, 0); err != nil {
 		return err
 	}
 	ticks := int(math.Round(math.Abs(p.Scale-1.0) * 4))
@@ -403,7 +448,7 @@ func (d *DarwinDriver) Pinch(ctx context.Context, p protocol.PinchParams) error 
 	defer func() {
 		_ = d.KeyCombo(context.Background(), protocol.KeyParams{Key: "CTRL", Keys: []string{"CTRL"}, Action: "up", Repeat: 1})
 	}()
-	return d.Scroll(ctx, protocol.ScrollParams{Direction: dir, Amount: ticks, DurationMs: p.DurationMs})
+	return d.Scroll(ctx, protocol.ScrollParams{Direction: dir, Amount: ticks, DurationMs: dur, Human: p.Human})
 }
 
 func (d *DarwinDriver) MultiTap(ctx context.Context, p protocol.MultiTapParams) error {
@@ -440,21 +485,97 @@ func (d *DarwinDriver) Joystick(ctx context.Context, p protocol.JoystickParams) 
 	if s.Width <= 0 || s.Height <= 0 {
 		w, h = 100_000, 100_000
 	}
-	start, pts, moveMs := planJoystick(p, w, h)
-	if err := moveMacAbsolute(start, 0); err != nil {
-		return err
-	}
-	if C.omni_darwin_mouse_button(C.double(start.X), C.double(start.Y), 1, 1, 1) == 0 {
-		return errors.New("CGEvent joystick mouse down failed")
-	}
-	last := pts[len(pts)-1]
+	d.mu.Lock()
+	start, pts, moveMs := planJoystickTrajectory(p, w, h, d.rng)
+	stepDurs := human.ComputeMoveStepDurations(len(pts), moveMs, p.Human, d.rng)
+	btnRng := rand.New(rand.NewSource(d.rng.Int63()))
+	d.mu.Unlock()
+
+	var (
+		cursorMu  sync.Mutex
+		curPos    = start
+		stickHeld bool
+	)
 	defer func() {
-		C.omni_darwin_mouse_button(C.double(last.X), C.double(last.Y), 1, 0, 1)
+		cursorMu.Lock()
+		if stickHeld {
+			C.omni_darwin_mouse_button(C.double(curPos.X), C.double(curPos.Y), 1, 0, 1)
+			stickHeld = false
+		}
+		cursorMu.Unlock()
 	}()
-	if err := moveMacPath(ctx, pts, moveMs, 1); err != nil {
+
+	stickFn := func(stickCtx context.Context) error {
+		cursorMu.Lock()
+		if err := moveMacAbsolute(start, 0); err != nil {
+			cursorMu.Unlock()
+			return err
+		}
+		if C.omni_darwin_mouse_button(C.double(start.X), C.double(start.Y), 1, 1, 1) == 0 {
+			cursorMu.Unlock()
+			return errors.New("CGEvent joystick mouse down failed")
+		}
+		stickHeld = true
+		curPos = start
+		cursorMu.Unlock()
+
+		for i, pt := range pts {
+			if i < len(stepDurs) && stepDurs[i] > 0 {
+				if err := sleepCtx(stickCtx, stepDurs[i]); err != nil {
+					return err
+				}
+			}
+			cursorMu.Lock()
+			if stickCtx.Err() == nil && stickHeld {
+				if err := moveMacAbsolute(pt, 1); err != nil {
+					cursorMu.Unlock()
+					return err
+				}
+				curPos = pt
+			}
+			cursorMu.Unlock()
+		}
+		if err := sleepCtx(stickCtx, time.Duration(p.HoldMs)*time.Millisecond); err != nil {
+			return err
+		}
+		cursorMu.Lock()
+		if stickHeld {
+			C.omni_darwin_mouse_button(C.double(curPos.X), C.double(curPos.Y), 1, 0, 1)
+			stickHeld = false
+		}
+		cursorMu.Unlock()
+		return nil
+	}
+
+	buttonFn := func(btnCtx context.Context, _ int, bx, by, durMs int) error {
+		cursorMu.Lock()
+		defer cursorMu.Unlock()
+		if btnCtx.Err() != nil {
+			return btnCtx.Err()
+		}
+		wasHeld := stickHeld
+		if wasHeld {
+			C.omni_darwin_mouse_button(C.double(curPos.X), C.double(curPos.Y), 1, 0, 1)
+			stickHeld = false
+		}
+		if err := moveMacAbsolute(human.Vec2{X: float64(bx), Y: float64(by)}, 0); err != nil {
+			return err
+		}
+		if C.omni_darwin_mouse_button(C.double(bx), C.double(by), 1, 1, 1) == 0 {
+			return errors.New("CGEvent joystick button down failed")
+		}
+		err := sleepCtx(btnCtx, time.Duration(min(durMs, 80))*time.Millisecond)
+		C.omni_darwin_mouse_button(C.double(bx), C.double(by), 1, 0, 1)
+		if wasHeld && btnCtx.Err() == nil {
+			_ = moveMacAbsolute(curPos, 0)
+			if C.omni_darwin_mouse_button(C.double(curPos.X), C.double(curPos.Y), 1, 1, 1) != 0 {
+				stickHeld = true
+			}
+		}
 		return err
 	}
-	return sleepCtx(ctx, time.Duration(p.HoldMs)*time.Millisecond)
+
+	return runJoystickWithButtons(ctx, p.Buttons, p.Human, w, h, btnRng, stickFn, buttonFn)
 }
 
 func (d *DarwinDriver) Gesture(ctx context.Context, p protocol.GestureParams) error {
@@ -467,6 +588,9 @@ func (d *DarwinDriver) Gesture(ctx context.Context, p protocol.GestureParams) er
 	if !ok {
 		return nil
 	}
+	d.mu.Lock()
+	stepDurs := human.ComputeMoveStepDurations(max(0, len(pts)-2), durMs, false, d.rng)
+	d.mu.Unlock()
 	if err := moveMacAbsolute(pts[0], 0); err != nil {
 		return err
 	}
@@ -477,7 +601,7 @@ func (d *DarwinDriver) Gesture(ctx context.Context, p protocol.GestureParams) er
 	defer func() {
 		C.omni_darwin_mouse_button(C.double(last.X), C.double(last.Y), 1, 0, 1)
 	}()
-	return moveMacPath(ctx, pts[1:], durMs, 1)
+	return moveMacPath(ctx, pts[1:], stepDurs, 1)
 }
 
 func (d *DarwinDriver) TypeText(ctx context.Context, p protocol.TypeParams) error {
@@ -498,7 +622,10 @@ func (d *DarwinDriver) TypeText(ctx context.Context, p protocol.TypeParams) erro
 		}
 	} else if p.Text != "" {
 		runes := []rune(p.Text)
-		if p.Mode == "step" && p.DelayMs > 0 {
+		if (p.Mode == "step" && (p.DelayMs > 0 || p.Human)) || (p.Mode != "paste" && p.Human) {
+			d.mu.Lock()
+			typeRng := rand.New(rand.NewSource(d.rng.Int63()))
+			d.mu.Unlock()
 			for i, r := range runes {
 				if ctx.Err() != nil {
 					return ctx.Err()
@@ -507,8 +634,12 @@ func (d *DarwinDriver) TypeText(ctx context.Context, p protocol.TypeParams) erro
 					return err
 				}
 				if i < len(runes)-1 {
-					if err := sleepCtx(ctx, time.Duration(p.DelayMs)*time.Millisecond); err != nil {
-						return err
+					nextR := runes[i+1]
+					delayMs := human.ComputeTypeCharDelayMs(p.DelayMs, r, nextR, p.Human, typeRng)
+					if delayMs > 0 {
+						if err := sleepCtx(ctx, time.Duration(delayMs)*time.Millisecond); err != nil {
+							return err
+						}
 					}
 				}
 			}

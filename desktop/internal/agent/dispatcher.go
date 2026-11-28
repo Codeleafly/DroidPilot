@@ -73,8 +73,30 @@ func (d *Dispatcher) Handle(ctx context.Context, sender BinarySender, id, comman
 		return
 	}
 
-	data, err := d.execute(ctx, sender, id, command, rawParams, uploaded)
+	cmdCtx := ctx
+	if command != "device_info" {
+		var cancelCmd context.CancelFunc
+		cmdCtx, cancelCmd = context.WithCancel(ctx)
+		pauseCh := d.Gate.PauseChan()
+		doneCh := make(chan struct{})
+		go func() {
+			select {
+			case <-pauseCh:
+				cancelCmd()
+			case <-doneCh:
+			}
+		}()
+		defer func() {
+			close(doneCh)
+			cancelCmd()
+		}()
+	}
+
+	data, err := d.execute(cmdCtx, sender, id, command, rawParams, uploaded)
 	if err != nil {
+		if command != "device_info" && d.Gate.IsPaused() && !errors.Is(err, safety.ErrPausedByUser) {
+			err = safety.ErrPausedByUser
+		}
 		code := mapErrorCode(err)
 		d.Gate.RecordLog(fmt.Sprintf("%s (%s)", command, code), false)
 		_ = sender.SendCommandResponse(id, false, nil, &protocol.CmdErrorDto{
@@ -518,6 +540,10 @@ func (d *Dispatcher) executeCombo(ctx context.Context, rawParams json.RawMessage
 	if err != nil {
 		return nil, err
 	}
+	repeat := 1
+	if p.Repeat != nil && *p.Repeat >= 1 {
+		repeat = *p.Repeat
+	}
 	if len(p.Steps) == 0 {
 		// Burst shorthand
 		count := *p.Count
@@ -533,111 +559,130 @@ func (d *Dispatcher) executeCombo(ctx context.Context, rawParams json.RawMessage
 		if p.Jitter != nil {
 			jitter = *p.Jitter
 		}
-		for i := 0; i < count; i++ {
-			if d.Gate.IsPaused() {
-				return nil, safety.ErrPausedByUser
+		completed := 0
+		for rep := 0; rep < repeat; rep++ {
+			for i := 0; i < count; i++ {
+				if d.Gate.IsPaused() {
+					return nil, safety.ErrPausedByUser
+				}
+				tapP := protocol.TapParams{X: *p.X, Y: *p.Y, DurationMs: durMs, Human: p.Human, Jitter: jitter}
+				if err := d.Driver.Tap(ctx, tapP); err != nil {
+					return nil, err
+				}
+				completed++
+				if i < count-1 && intervalMs > 0 {
+					if !d.Gate.AwaitDelayUnlessPaused(ctx, time.Duration(intervalMs)*time.Millisecond) {
+						return nil, safety.ErrPausedByUser
+					}
+				}
 			}
-			tapP := protocol.TapParams{X: *p.X, Y: *p.Y, DurationMs: durMs, Human: p.Human, Jitter: jitter}
-			if err := d.Driver.Tap(ctx, tapP); err != nil {
-				return nil, err
-			}
-			if i < count-1 && intervalMs > 0 {
+			if rep < repeat-1 && intervalMs > 0 {
 				if !d.Gate.AwaitDelayUnlessPaused(ctx, time.Duration(intervalMs)*time.Millisecond) {
 					return nil, safety.ErrPausedByUser
 				}
 			}
 		}
-		return map[string]any{"completedSteps": count, "totalSteps": count, "dispatched": true}, nil
+		return map[string]any{"completedSteps": completed, "totalSteps": count * repeat, "repeat": repeat, "dispatched": true}, nil
 	}
 
 	completed := 0
-	for i, st := range p.Steps {
-		if d.Gate.IsPaused() {
-			return nil, safety.ErrPausedByUser
-		}
-		var b json.RawMessage
-		if i < len(p.RawSteps) {
-			b = p.RawSteps[i]
-		} else {
-			b, _ = json.Marshal(st)
-		}
-		switch st.Type {
-		case "wait":
-			dur := 0
-			if st.DurationMs != nil {
-				dur = *st.DurationMs
-			}
-			if !d.Gate.AwaitDelayUnlessPaused(ctx, time.Duration(dur)*time.Millisecond) {
+	for rep := 0; rep < repeat; rep++ {
+		for i, st := range p.Steps {
+			if d.Gate.IsPaused() {
 				return nil, safety.ErrPausedByUser
 			}
-		case "tap":
-			tp, err := protocol.ParseTap(b, false)
-			if err != nil {
-				return nil, err
+			var b json.RawMessage
+			if i < len(p.RawSteps) {
+				b = p.RawSteps[i]
+			} else {
+				b, _ = json.Marshal(st)
 			}
-			if err := d.Driver.Tap(ctx, tp); err != nil {
-				return nil, err
+			switch st.Type {
+			case "wait":
+				dur := 0
+				if st.DurationMs != nil {
+					dur = *st.DurationMs
+				}
+				if !d.Gate.AwaitDelayUnlessPaused(ctx, time.Duration(dur)*time.Millisecond) {
+					return nil, safety.ErrPausedByUser
+				}
+			case "tap":
+				tp, err := protocol.ParseTap(b, false)
+				if err != nil {
+					return nil, err
+				}
+				if err := d.Driver.Tap(ctx, tp); err != nil {
+					return nil, err
+				}
+			case "click":
+				cp, err := protocol.ParseClick(b)
+				if err != nil {
+					return nil, err
+				}
+				if err := d.Driver.Click(ctx, cp); err != nil {
+					return nil, err
+				}
+			case "move":
+				mp, err := protocol.ParseMove(b)
+				if err != nil {
+					return nil, err
+				}
+				if err := d.Driver.Move(ctx, mp); err != nil {
+					return nil, err
+				}
+			case "scroll":
+				sp, err := protocol.ParseScroll(b)
+				if err != nil {
+					return nil, err
+				}
+				if err := d.Driver.Scroll(ctx, sp); err != nil {
+					return nil, err
+				}
+			case "swipe":
+				sw, err := protocol.ParseSwipe(b)
+				if err != nil {
+					return nil, err
+				}
+				if err := d.Driver.Swipe(ctx, sw); err != nil {
+					return nil, err
+				}
+			case "multi_tap":
+				mt, err := protocol.ParseMultiTap(b)
+				if err != nil {
+					return nil, err
+				}
+				if err := d.Driver.MultiTap(ctx, mt); err != nil {
+					return nil, err
+				}
+			case "joystick":
+				jp, err := protocol.ParseJoystick(b)
+				if err != nil {
+					return nil, err
+				}
+				if err := d.Driver.Joystick(ctx, jp); err != nil {
+					return nil, err
+				}
+			case "key":
+				kp, err := protocol.ParseKey(b)
+				if err != nil {
+					return nil, err
+				}
+				if err := d.Driver.KeyCombo(ctx, kp); err != nil {
+					return nil, err
+				}
+			case "type":
+				tp, err := protocol.ParseType(b)
+				if err != nil {
+					return nil, err
+				}
+				if err := d.Driver.TypeText(ctx, tp); err != nil {
+					return nil, err
+				}
+			default:
+				return nil, fmt.Errorf("%w: unsupported combo step type %q", protocol.CauseInvalidPayload, st.Type)
 			}
-		case "click":
-			cp, err := protocol.ParseClick(b)
-			if err != nil {
-				return nil, err
-			}
-			if err := d.Driver.Click(ctx, cp); err != nil {
-				return nil, err
-			}
-		case "move":
-			mp, err := protocol.ParseMove(b)
-			if err != nil {
-				return nil, err
-			}
-			if err := d.Driver.Move(ctx, mp); err != nil {
-				return nil, err
-			}
-		case "scroll":
-			sp, err := protocol.ParseScroll(b)
-			if err != nil {
-				return nil, err
-			}
-			if err := d.Driver.Scroll(ctx, sp); err != nil {
-				return nil, err
-			}
-		case "swipe":
-			sw, err := protocol.ParseSwipe(b)
-			if err != nil {
-				return nil, err
-			}
-			if err := d.Driver.Swipe(ctx, sw); err != nil {
-				return nil, err
-			}
-		case "multi_tap":
-			mt, err := protocol.ParseMultiTap(b)
-			if err != nil {
-				return nil, err
-			}
-			if err := d.Driver.MultiTap(ctx, mt); err != nil {
-				return nil, err
-			}
-		case "joystick":
-			jp, err := protocol.ParseJoystick(b)
-			if err != nil {
-				return nil, err
-			}
-			if err := d.Driver.Joystick(ctx, jp); err != nil {
-				return nil, err
-			}
-		case "key":
-			kp, err := protocol.ParseKey(b)
-			if err != nil {
-				return nil, err
-			}
-			if err := d.Driver.KeyCombo(ctx, kp); err != nil {
-				return nil, err
-			}
-		default:
-			return nil, fmt.Errorf("%w: unsupported combo step type %q", protocol.CauseInvalidPayload, st.Type)
+			completed++
 		}
-		completed++
 	}
-	return map[string]any{"completedSteps": completed, "totalSteps": len(p.Steps), "dispatched": true}, nil
+	return map[string]any{"completedSteps": completed, "totalSteps": len(p.Steps) * repeat, "repeat": repeat, "dispatched": true}, nil
 }

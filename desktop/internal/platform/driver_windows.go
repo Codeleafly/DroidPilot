@@ -256,20 +256,6 @@ func copyMemory(dst unsafe.Pointer, src uintptr, size uintptr) {
 	_, _, _ = procRtlMoveMemory.Call(uintptr(dst), src, size)
 }
 
-func sleepCtx(ctx context.Context, dur time.Duration) error {
-	if dur <= 0 {
-		return ctx.Err()
-	}
-	t := time.NewTimer(dur)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
-	}
-}
-
 var (
 	winEnumOnce sync.Once
 	winEnumCB   uintptr
@@ -537,14 +523,13 @@ func (d *WindowsDriver) moveAbsolute(pt human.Vec2) error {
 	return sendMouseInput(ax, ay, 0, mouseEventfMove|mouseEventfAbsolute|mouseEventfVirtualDesk)
 }
 
-func (d *WindowsDriver) movePath(ctx context.Context, pts []human.Vec2, totalMs int) error {
+func (d *WindowsDriver) movePath(ctx context.Context, pts []human.Vec2, stepDurs []time.Duration) error {
 	if len(pts) == 0 {
 		return nil
 	}
-	if len(pts) == 1 || totalMs <= 0 {
+	if len(pts) == 1 || len(stepDurs) == 0 {
 		return d.moveAbsolute(pts[len(pts)-1])
 	}
-	stepDur := time.Duration(totalMs) * time.Millisecond / time.Duration(len(pts))
 	for i, pt := range pts {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -552,13 +537,9 @@ func (d *WindowsDriver) movePath(ctx context.Context, pts []human.Vec2, totalMs 
 		if err := d.moveAbsolute(pt); err != nil {
 			return err
 		}
-		if i < len(pts)-1 && stepDur > 0 {
-			timer := time.NewTimer(stepDur)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return ctx.Err()
-			case <-timer.C:
+		if i < len(pts)-1 && i < len(stepDurs) && stepDurs[i] > 0 {
+			if err := sleepCtx(ctx, stepDurs[i]); err != nil {
+				return err
 			}
 		}
 	}
@@ -585,13 +566,15 @@ func (d *WindowsDriver) Click(ctx context.Context, p protocol.ClickParams) error
 	dur := human.HumanDuration(p.DurationMs, p.Human, d.rng)
 	start := currentCursorPos(target)
 	var movePts []human.Vec2
+	var moveDurs []time.Duration
 	if p.Human {
 		movePts = human.ComputeMoveTrajectory(start, target, nil, true, max(1, s.Width), max(1, s.Height), 12, d.rng)
+		moveDurs = human.ComputeMoveStepDurations(len(movePts)-1, min(140, max(40, dur)), true, d.rng)
 	}
 	d.mu.Unlock()
 
 	if len(movePts) > 1 {
-		if err := d.movePath(ctx, movePts, min(140, max(40, dur))); err != nil {
+		if err := d.movePath(ctx, movePts, moveDurs); err != nil {
 			return err
 		}
 	} else {
@@ -615,12 +598,17 @@ func (d *WindowsDriver) Click(ctx context.Context, p protocol.ClickParams) error
 		if err := sendMouseInput(ax, ay, 0, downFlag|mouseEventfAbsolute|mouseEventfVirtualDesk); err != nil {
 			return err
 		}
-		time.Sleep(time.Duration(dur) * time.Millisecond)
+		if err := sleepCtx(ctx, time.Duration(dur)*time.Millisecond); err != nil {
+			_ = sendMouseInput(ax, ay, 0, upFlag|mouseEventfAbsolute|mouseEventfVirtualDesk)
+			return err
+		}
 		if err := sendMouseInput(ax, ay, 0, upFlag|mouseEventfAbsolute|mouseEventfVirtualDesk); err != nil {
 			return err
 		}
 		if i < p.Clicks-1 {
-			time.Sleep(65 * time.Millisecond)
+			if err := sleepCtx(ctx, 65*time.Millisecond); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -651,14 +639,20 @@ func (d *WindowsDriver) Move(ctx context.Context, p protocol.MoveParams) error {
 		}
 		path = human.SampleCatmullRom(raw, 6, w, h)
 	}
+	stepDurs := human.ComputeMoveStepDurations(max(0, len(path)-1), dur, p.Human, d.rng)
 	d.mu.Unlock()
 
-	return d.movePath(ctx, path, dur)
+	return d.movePath(ctx, path, stepDurs)
 }
 
 func (d *WindowsDriver) Scroll(ctx context.Context, p protocol.ScrollParams) error {
 	if p.X != nil && p.Y != nil {
-		if err := d.moveAbsolute(human.Vec2{X: float64(*p.X), Y: float64(*p.Y)}); err != nil {
+		s, _ := d.GetScreenInfo()
+		w, h := max(1, s.Width), max(1, s.Height)
+		d.mu.Lock()
+		target := human.JitterPoint(float64(*p.X), float64(*p.Y), human.EffectiveJitter(p.Human, 0, 4), w, h, d.rng)
+		d.mu.Unlock()
+		if err := d.moveAbsolute(target); err != nil {
 			return err
 		}
 	}
@@ -684,9 +678,15 @@ func (d *WindowsDriver) Scroll(ctx context.Context, p protocol.ScrollParams) err
 	if steps == 0 {
 		return nil
 	}
-	sleepPerTick := time.Duration(0)
-	if p.DurationMs > 0 && steps > 1 {
-		sleepPerTick = time.Duration(p.DurationMs) * time.Millisecond / time.Duration(steps)
+	var stepDurs []time.Duration
+	if steps > 1 && (p.DurationMs > 0 || p.Human) {
+		d.mu.Lock()
+		dur := 0
+		if p.DurationMs > 0 {
+			dur = human.HumanDuration(p.DurationMs, p.Human, d.rng)
+		}
+		stepDurs = human.ComputeScrollStepDurations(steps-1, dur, p.Human, d.rng)
+		d.mu.Unlock()
 	}
 
 	remY := dy
@@ -720,8 +720,10 @@ func (d *WindowsDriver) Scroll(ctx context.Context, p protocol.ScrollParams) err
 				return err
 			}
 		}
-		if sleepPerTick > 0 && i < steps-1 {
-			time.Sleep(sleepPerTick)
+		if i < len(stepDurs) && stepDurs[i] > 0 {
+			if err := sleepCtx(ctx, stepDurs[i]); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -738,6 +740,14 @@ func (d *WindowsDriver) Swipe(ctx context.Context, p protocol.SwipeParams) error
 	dur := human.HumanDuration(p.DurationMs, p.Human, d.rng)
 	steps := max(10, min(64, dur/12))
 	pts := human.ComputeMoveTrajectory(start, end, p.Curve, p.Human, w, h, steps, d.rng)
+	stepDurs := human.ComputeMoveStepDurations(max(0, len(pts)-2), dur, p.Human, d.rng)
+	var holdStartMs, holdEndMs int
+	if p.HoldStartMs > 0 {
+		holdStartMs = human.HumanDuration(p.HoldStartMs, p.Human, d.rng)
+	}
+	if p.HoldEndMs > 0 {
+		holdEndMs = human.HumanDuration(p.HoldEndMs, p.Human, d.rng)
+	}
 	d.mu.Unlock()
 
 	if err := d.moveAbsolute(pts[0]); err != nil {
@@ -747,11 +757,23 @@ func (d *WindowsDriver) Swipe(ctx context.Context, p protocol.SwipeParams) error
 	if err := sendMouseInput(ax, ay, 0, mouseEventfLeftDown|mouseEventfAbsolute|mouseEventfVirtualDesk); err != nil {
 		return err
 	}
-	err := d.movePath(ctx, pts[1:], dur)
 	last := pts[len(pts)-1]
-	lx, ly := d.toAbsoluteMouse(last.X, last.Y)
-	_ = sendMouseInput(lx, ly, 0, mouseEventfLeftUp|mouseEventfAbsolute|mouseEventfVirtualDesk)
-	return err
+	defer func() {
+		lx, ly := d.toAbsoluteMouse(last.X, last.Y)
+		_ = sendMouseInput(lx, ly, 0, mouseEventfLeftUp|mouseEventfAbsolute|mouseEventfVirtualDesk)
+	}()
+	if holdStartMs > 0 {
+		if err := sleepCtx(ctx, time.Duration(holdStartMs)*time.Millisecond); err != nil {
+			return err
+		}
+	}
+	if err := d.movePath(ctx, pts[1:], stepDurs); err != nil {
+		return err
+	}
+	if holdEndMs > 0 {
+		return sleepCtx(ctx, time.Duration(holdEndMs)*time.Millisecond)
+	}
+	return nil
 }
 
 func (d *WindowsDriver) ensureTouchInjection() bool {
@@ -803,8 +825,26 @@ func injectTouches(contacts []winPointerTouchInfo) bool {
 }
 
 func (d *WindowsDriver) Pinch(ctx context.Context, p protocol.PinchParams) error {
+	s, _ := d.GetScreenInfo()
+	w, h := max(1, s.Width), max(1, s.Height)
+
+	d.mu.Lock()
+	center := human.JitterPoint(float64(p.X), float64(p.Y), human.EffectiveJitter(p.Human, 0, 4), w, h, d.rng)
+	dur := human.HumanDuration(p.DurationMs, p.Human, d.rng)
+	spread := float64(p.Spread)
+	if p.Human {
+		spread *= 0.90 + d.rng.Float64()*0.20
+	}
+	steps := max(8, min(32, dur/16))
+	stepDurs := human.ComputeMoveStepDurations(steps, dur, p.Human, d.rng)
+	var diagDrift float64
+	if p.Human {
+		diagDrift = (d.rng.Float64()*2 - 1) * 8.0
+	}
+	d.mu.Unlock()
+
 	if d.ensureTouchInjection() {
-		halfDiag := (float64(p.Spread) / 2.0) / math.Sqrt2
+		halfDiag := (spread / 2.0) / math.Sqrt2
 		var startHalf, endHalf float64
 		if p.Scale > 1.0 {
 			endHalf = max(24.0, halfDiag)
@@ -815,8 +855,6 @@ func (d *WindowsDriver) Pinch(ctx context.Context, p protocol.PinchParams) error
 		} else {
 			startHalf, endHalf = max(20.0, halfDiag), max(20.0, halfDiag)
 		}
-		steps := max(8, min(32, p.DurationMs/16))
-		stepDur := time.Duration(p.DurationMs) * time.Millisecond / time.Duration(steps)
 		touchesDown := false
 		var lastX1, lastY1, lastX2, lastY2 int32
 		releaseTouches := func() {
@@ -830,10 +868,17 @@ func (d *WindowsDriver) Pinch(ctx context.Context, p protocol.PinchParams) error
 		}
 		defer releaseTouches()
 		for i := 0; i <= steps; i++ {
-			t := float64(i) / float64(steps)
-			h := startHalf + (endHalf-startHalf)*t
-			x1, y1 := int32(math.Round(float64(p.X)-h)), int32(math.Round(float64(p.Y)-h))
-			x2, y2 := int32(math.Round(float64(p.X)+h)), int32(math.Round(float64(p.Y)+h))
+			rawT := float64(i) / float64(steps)
+			t := rawT
+			if p.Human {
+				t = human.EaseInOutCubic(rawT)
+			}
+			half := startHalf + (endHalf-startHalf)*t
+			bow := diagDrift * math.Sin(math.Pi*rawT)
+			p1 := human.ClampVec(center.X-half+bow, center.Y-half-bow, w, h)
+			p2 := human.ClampVec(center.X+half-bow, center.Y+half+bow, w, h)
+			x1, y1 := int32(math.Round(p1.X)), int32(math.Round(p1.Y))
+			x2, y2 := int32(math.Round(p2.X)), int32(math.Round(p2.Y))
 			lastX1, lastY1, lastX2, lastY2 = x1, y1, x2, y2
 			flags := uint32(pointerFlagInRange | pointerFlagInContact | pointerFlagUpdate)
 			if i == 0 {
@@ -844,7 +889,11 @@ func (d *WindowsDriver) Pinch(ctx context.Context, p protocol.PinchParams) error
 			}
 			touchesDown = true
 			if i < steps {
-				if err := sleepCtx(ctx, stepDur); err != nil {
+				waitDur := time.Duration(dur) * time.Millisecond / time.Duration(steps)
+				if i < len(stepDurs) {
+					waitDur = stepDurs[i]
+				}
+				if err := sleepCtx(ctx, waitDur); err != nil {
 					releaseTouches()
 					return err
 				}
@@ -856,7 +905,7 @@ func (d *WindowsDriver) Pinch(ctx context.Context, p protocol.PinchParams) error
 	}
 
 	// Reliable Ctrl + MouseWheel fallback on non-touch Windows desktops
-	_ = d.moveAbsolute(human.Vec2{X: float64(p.X), Y: float64(p.Y)})
+	_ = d.moveAbsolute(center)
 	ticks := int(math.Round(math.Abs(p.Scale-1.0) * 4))
 	if ticks < 1 {
 		ticks = 1
@@ -870,7 +919,7 @@ func (d *WindowsDriver) Pinch(ctx context.Context, p protocol.PinchParams) error
 	}
 	_ = sendKeybdInput(0x11, 0, 0) // VK_CONTROL down
 	defer sendKeybdInput(0x11, 0, keyEventfKeyUp)
-	return d.Scroll(ctx, protocol.ScrollParams{Direction: dir, Amount: ticks, DurationMs: p.DurationMs})
+	return d.Scroll(ctx, protocol.ScrollParams{Direction: dir, Amount: ticks, DurationMs: dur, Human: p.Human})
 }
 
 func (d *WindowsDriver) MultiTap(ctx context.Context, p protocol.MultiTapParams) error {
@@ -925,45 +974,240 @@ func (d *WindowsDriver) Rotate(ctx context.Context, p protocol.RotateParams) err
 func (d *WindowsDriver) Joystick(ctx context.Context, p protocol.JoystickParams) error {
 	s, _ := d.GetScreenInfo()
 	w, h := max(1, s.Width), max(1, s.Height)
-	var target human.Vec2
-	switch {
-	case p.Angle != nil && p.Distance != nil:
-		rad := (*p.Angle) * math.Pi / 180.0
-		target = human.ClampVec(float64(p.X)+float64(*p.Distance)*math.Cos(rad), float64(p.Y)-float64(*p.Distance)*math.Sin(rad), w, h)
-	case p.Dx != nil && p.Dy != nil:
-		target = human.ClampVec(float64(p.X+*p.Dx), float64(p.Y+*p.Dy), w, h)
-	default:
-		last := p.Waypoints[len(p.Waypoints)-1]
-		target = human.ClampVec(last[0], last[1], w, h)
-	}
-	moveMs := 120
-	if p.MoveMs != nil {
-		moveMs = *p.MoveMs
-	}
-	if err := d.moveAbsolute(human.Vec2{X: float64(p.X), Y: float64(p.Y)}); err != nil {
-		return err
-	}
-	ax, ay := d.toAbsoluteMouse(float64(p.X), float64(p.Y))
-	if err := sendMouseInput(ax, ay, 0, mouseEventfLeftDown|mouseEventfAbsolute|mouseEventfVirtualDesk); err != nil {
-		return err
-	}
-	defer func() {
-		lx, ly := d.toAbsoluteMouse(target.X, target.Y)
-		_ = sendMouseInput(lx, ly, 0, mouseEventfLeftUp|mouseEventfAbsolute|mouseEventfVirtualDesk)
-	}()
-	if err := d.movePath(ctx, []human.Vec2{target}, moveMs); err != nil {
-		return err
-	}
-	if p.HoldMs > 0 {
-		timer := time.NewTimer(time.Duration(p.HoldMs) * time.Millisecond)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
+
+	d.mu.Lock()
+	start, pts, moveMs := planJoystickTrajectory(p, w, h, d.rng)
+	stepDurs := human.ComputeMoveStepDurations(len(pts), moveMs, p.Human, d.rng)
+	btnRng := rand.New(rand.NewSource(d.rng.Int63()))
+	d.mu.Unlock()
+
+	if d.ensureTouchInjection() {
+		if err, ok := d.joystickMultiTouch(ctx, start, pts, stepDurs, p, w, h, btnRng); ok {
+			return err
 		}
 	}
-	return nil
+	return d.joystickMouseFallback(ctx, start, pts, stepDurs, p, w, h, btnRng)
+}
+
+func (d *WindowsDriver) joystickMultiTouch(
+	ctx context.Context,
+	start human.Vec2,
+	pts []human.Vec2,
+	stepDurs []time.Duration,
+	p protocol.JoystickParams,
+	w, h int,
+	btnRng *rand.Rand,
+) (error, bool) {
+	var (
+		touchMu       sync.Mutex
+		active        = make(map[uint32]winPointerTouchInfo)
+		stickAccepted = false
+	)
+	buildBatch := func(overrideID uint32, overrideContact winPointerTouchInfo) []winPointerTouchInfo {
+		batch := make([]winPointerTouchInfo, 0, len(active)+1)
+		for id, c := range active {
+			if id == overrideID {
+				continue
+			}
+			c.PointerInfo.PointerFlags = pointerFlagInRange | pointerFlagInContact | pointerFlagUpdate
+			batch = append(batch, c)
+		}
+		batch = append(batch, overrideContact)
+		return batch
+	}
+	defer func() {
+		touchMu.Lock()
+		if len(active) > 0 {
+			ups := make([]winPointerTouchInfo, 0, len(active))
+			for id, c := range active {
+				ups = append(ups, makeTouchContact(id, c.PointerInfo.PtPixelLocation.X, c.PointerInfo.PtPixelLocation.Y, pointerFlagUp))
+			}
+			active = make(map[uint32]winPointerTouchInfo)
+			injectTouches(ups)
+		}
+		touchMu.Unlock()
+	}()
+
+	touchMu.Lock()
+	sx, sy := int32(math.Round(start.X)), int32(math.Round(start.Y))
+	downStick := makeTouchContact(0, sx, sy, pointerFlagInRange|pointerFlagInContact|pointerFlagDown)
+	if !injectTouches([]winPointerTouchInfo{downStick}) {
+		touchMu.Unlock()
+		return nil, false
+	}
+	stickAccepted = true
+	downStick.PointerInfo.PointerFlags = pointerFlagInRange | pointerFlagInContact | pointerFlagUpdate
+	active[0] = downStick
+	touchMu.Unlock()
+
+	err := runJoystickWithButtons(
+		ctx,
+		p.Buttons,
+		p.Human,
+		w, h,
+		btnRng,
+		func(stickCtx context.Context) error {
+			for i, pt := range pts {
+				if i < len(stepDurs) && stepDurs[i] > 0 {
+					if err := sleepCtx(stickCtx, stepDurs[i]); err != nil {
+						return err
+					}
+				}
+				touchMu.Lock()
+				if stickCtx.Err() == nil {
+					if _, exists := active[0]; exists {
+						upd := makeTouchContact(0, int32(math.Round(pt.X)), int32(math.Round(pt.Y)), pointerFlagInRange|pointerFlagInContact|pointerFlagUpdate)
+						batch := buildBatch(0, upd)
+						active[0] = upd
+						injectTouches(batch)
+					}
+				}
+				touchMu.Unlock()
+			}
+			if err := sleepCtx(stickCtx, time.Duration(p.HoldMs)*time.Millisecond); err != nil {
+				return err
+			}
+			touchMu.Lock()
+			if c, exists := active[0]; exists {
+				up := makeTouchContact(0, c.PointerInfo.PtPixelLocation.X, c.PointerInfo.PtPixelLocation.Y, pointerFlagUp)
+				batch := buildBatch(0, up)
+				delete(active, 0)
+				injectTouches(batch)
+			}
+			touchMu.Unlock()
+			return nil
+		},
+		func(btnCtx context.Context, idx, bx, by, durMs int) error {
+			id := uint32(idx + 1)
+			touchMu.Lock()
+			if btnCtx.Err() != nil {
+				touchMu.Unlock()
+				return btnCtx.Err()
+			}
+			down := makeTouchContact(id, int32(bx), int32(by), pointerFlagInRange|pointerFlagInContact|pointerFlagDown)
+			batch := buildBatch(id, down)
+			down.PointerInfo.PointerFlags = pointerFlagInRange | pointerFlagInContact | pointerFlagUpdate
+			active[id] = down
+			injectTouches(batch)
+			touchMu.Unlock()
+
+			waitErr := sleepCtx(btnCtx, time.Duration(durMs)*time.Millisecond)
+
+			touchMu.Lock()
+			if _, exists := active[id]; exists {
+				up := makeTouchContact(id, int32(bx), int32(by), pointerFlagUp)
+				upBatch := buildBatch(id, up)
+				delete(active, id)
+				injectTouches(upBatch)
+			}
+			touchMu.Unlock()
+			return waitErr
+		},
+	)
+	return err, stickAccepted
+}
+
+func (d *WindowsDriver) joystickMouseFallback(
+	ctx context.Context,
+	start human.Vec2,
+	pts []human.Vec2,
+	stepDurs []time.Duration,
+	p protocol.JoystickParams,
+	w, h int,
+	btnRng *rand.Rand,
+) error {
+	var (
+		cursorMu  sync.Mutex
+		curPos    = start
+		stickHeld bool
+	)
+	defer func() {
+		cursorMu.Lock()
+		if stickHeld {
+			lx, ly := d.toAbsoluteMouse(curPos.X, curPos.Y)
+			_ = sendMouseInput(lx, ly, 0, mouseEventfLeftUp|mouseEventfAbsolute|mouseEventfVirtualDesk)
+			stickHeld = false
+		}
+		cursorMu.Unlock()
+	}()
+
+	stickFn := func(stickCtx context.Context) error {
+		cursorMu.Lock()
+		if err := d.moveAbsolute(start); err != nil {
+			cursorMu.Unlock()
+			return err
+		}
+		ax, ay := d.toAbsoluteMouse(start.X, start.Y)
+		if err := sendMouseInput(ax, ay, 0, mouseEventfLeftDown|mouseEventfAbsolute|mouseEventfVirtualDesk); err != nil {
+			cursorMu.Unlock()
+			return err
+		}
+		stickHeld = true
+		curPos = start
+		cursorMu.Unlock()
+
+		for i, pt := range pts {
+			if i < len(stepDurs) && stepDurs[i] > 0 {
+				if err := sleepCtx(stickCtx, stepDurs[i]); err != nil {
+					return err
+				}
+			}
+			cursorMu.Lock()
+			if stickCtx.Err() == nil && stickHeld {
+				if err := d.moveAbsolute(pt); err != nil {
+					cursorMu.Unlock()
+					return err
+				}
+				curPos = pt
+			}
+			cursorMu.Unlock()
+		}
+		if err := sleepCtx(stickCtx, time.Duration(p.HoldMs)*time.Millisecond); err != nil {
+			return err
+		}
+		cursorMu.Lock()
+		if stickHeld {
+			lx, ly := d.toAbsoluteMouse(curPos.X, curPos.Y)
+			_ = sendMouseInput(lx, ly, 0, mouseEventfLeftUp|mouseEventfAbsolute|mouseEventfVirtualDesk)
+			stickHeld = false
+		}
+		cursorMu.Unlock()
+		return nil
+	}
+
+	buttonFn := func(btnCtx context.Context, _ int, bx, by, durMs int) error {
+		cursorMu.Lock()
+		defer cursorMu.Unlock()
+		if btnCtx.Err() != nil {
+			return btnCtx.Err()
+		}
+		wasHeld := stickHeld
+		if wasHeld {
+			lx, ly := d.toAbsoluteMouse(curPos.X, curPos.Y)
+			_ = sendMouseInput(lx, ly, 0, mouseEventfLeftUp|mouseEventfAbsolute|mouseEventfVirtualDesk)
+			stickHeld = false
+		}
+		target := human.Vec2{X: float64(bx), Y: float64(by)}
+		if err := d.moveAbsolute(target); err != nil {
+			return err
+		}
+		ax, ay := d.toAbsoluteMouse(target.X, target.Y)
+		if err := sendMouseInput(ax, ay, 0, mouseEventfLeftDown|mouseEventfAbsolute|mouseEventfVirtualDesk); err != nil {
+			return err
+		}
+		err := sleepCtx(btnCtx, time.Duration(min(durMs, 80))*time.Millisecond)
+		_ = sendMouseInput(ax, ay, 0, mouseEventfLeftUp|mouseEventfAbsolute|mouseEventfVirtualDesk)
+		if wasHeld && btnCtx.Err() == nil {
+			_ = d.moveAbsolute(curPos)
+			sx, sy := d.toAbsoluteMouse(curPos.X, curPos.Y)
+			if sendMouseInput(sx, sy, 0, mouseEventfLeftDown|mouseEventfAbsolute|mouseEventfVirtualDesk) == nil {
+				stickHeld = true
+			}
+		}
+		return err
+	}
+
+	return runJoystickWithButtons(ctx, p.Buttons, p.Human, w, h, btnRng, stickFn, buttonFn)
 }
 
 func (d *WindowsDriver) Gesture(ctx context.Context, p protocol.GestureParams) error {
@@ -986,6 +1230,9 @@ func (d *WindowsDriver) Gesture(ctx context.Context, p protocol.GestureParams) e
 	if primary.Smooth && len(pts) >= 3 {
 		pts = human.SampleCatmullRom(pts, 6, w, h)
 	}
+	d.mu.Lock()
+	stepDurs := human.ComputeMoveStepDurations(max(0, len(pts)-2), primary.DurationMs, false, d.rng)
+	d.mu.Unlock()
 	if err := d.moveAbsolute(pts[0]); err != nil {
 		return err
 	}
@@ -993,7 +1240,7 @@ func (d *WindowsDriver) Gesture(ctx context.Context, p protocol.GestureParams) e
 	if err := sendMouseInput(ax, ay, 0, mouseEventfLeftDown|mouseEventfAbsolute|mouseEventfVirtualDesk); err != nil {
 		return err
 	}
-	err := d.movePath(ctx, pts[1:], primary.DurationMs)
+	err := d.movePath(ctx, pts[1:], stepDurs)
 	last := pts[len(pts)-1]
 	lx, ly := d.toAbsoluteMouse(last.X, last.Y)
 	_ = sendMouseInput(lx, ly, 0, mouseEventfLeftUp|mouseEventfAbsolute|mouseEventfVirtualDesk)
@@ -1004,7 +1251,9 @@ func (d *WindowsDriver) TypeText(ctx context.Context, p protocol.TypeParams) err
 	if p.Clear {
 		_ = d.KeyCombo(ctx, protocol.KeyParams{Key: "CTRL+A", Keys: []string{"CTRL", "A"}, Action: "press", Repeat: 1})
 		_ = d.KeyCombo(ctx, protocol.KeyParams{Key: "BACKSPACE", Keys: []string{"BACKSPACE"}, Action: "press", Repeat: 1})
-		time.Sleep(25 * time.Millisecond)
+		if err := sleepCtx(ctx, 25*time.Millisecond); err != nil {
+			return err
+		}
 	}
 
 	if p.Mode == "paste" {
@@ -1015,25 +1264,41 @@ func (d *WindowsDriver) TypeText(ctx context.Context, p protocol.TypeParams) err
 			return err
 		}
 	} else {
-		utf16Units := utf16.Encode([]rune(p.Text))
-		for i, u := range utf16Units {
+		runes := []rune(p.Text)
+		stepwise := (p.Mode == "step" && (p.DelayMs > 0 || p.Human)) || (p.Mode != "paste" && p.Human)
+		var typeRng *rand.Rand
+		if stepwise && p.Human {
+			d.mu.Lock()
+			typeRng = rand.New(rand.NewSource(d.rng.Int63()))
+			d.mu.Unlock()
+		}
+		for i, r := range runes {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if err := sendKeybdInput(0, u, keyEventfUnicode); err != nil {
-				return err
+			for _, u := range utf16.Encode([]rune{r}) {
+				if err := sendKeybdInput(0, u, keyEventfUnicode); err != nil {
+					return err
+				}
+				if err := sendKeybdInput(0, u, keyEventfUnicode|keyEventfKeyUp); err != nil {
+					return err
+				}
 			}
-			if err := sendKeybdInput(0, u, keyEventfUnicode|keyEventfKeyUp); err != nil {
-				return err
-			}
-			if p.Mode == "step" && p.DelayMs > 0 && i < len(utf16Units)-1 {
-				time.Sleep(time.Duration(p.DelayMs) * time.Millisecond)
+			if stepwise && i < len(runes)-1 {
+				delayMs := human.ComputeTypeCharDelayMs(p.DelayMs, r, runes[i+1], p.Human, typeRng)
+				if delayMs > 0 {
+					if err := sleepCtx(ctx, time.Duration(delayMs)*time.Millisecond); err != nil {
+						return err
+					}
+				}
 			}
 		}
 	}
 
 	if p.Submit {
-		time.Sleep(25 * time.Millisecond)
+		if err := sleepCtx(ctx, 25*time.Millisecond); err != nil {
+			return err
+		}
 		return d.KeyCombo(ctx, protocol.KeyParams{Key: "ENTER", Keys: []string{"ENTER"}, Action: "press", Repeat: 1})
 	}
 	return nil

@@ -247,4 +247,44 @@ class CommandValidatorTest {
             CommandValidator.parseScroll(obj("""{}"""))
         }
     }
+
+    @Test
+    fun humanTypePinchSwipeHoldAndComboRepeat_validateCleanly() {
+        val sw = CommandValidator.parseSwipe(
+            obj("""{"x1":100,"y1":200,"x2":400,"y2":800,"durationMs":300,"holdStartMs":150,"holdEndMs":100,"human":true}"""),
+        )
+        assertEquals(150L, sw.holdStartMs)
+        assertEquals(100L, sw.holdEndMs)
+        assertTrue(sw.human)
+        assertThrows(IllegalArgumentException::class.java) {
+            CommandValidator.parseSwipe(obj("""{"x1":1,"y1":2,"x2":3,"y2":4,"durationMs":300,"holdStartMs":30001}"""))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            CommandValidator.parseSwipe(obj("""{"x1":1,"y1":2,"x2":3,"y2":4,"durationMs":20000,"holdStartMs":25000,"holdEndMs":20000}"""))
+        }
+
+        val pinch = CommandValidator.parsePinch(obj("""{"x":500,"y":900,"scale":1.5,"human":true}"""))
+        assertTrue(pinch.human)
+
+        val ty = CommandValidator.parseType(obj("""{"text":"hello","human":true}"""))
+        assertTrue(ty.human)
+        assertEquals("auto", ty.mode)
+
+        val comboItems = CommandValidator.parseCombo(
+            obj("""{"steps":[{"type":"tap","x":50,"y":60},{"type":"type","text":"gg","human":true,"submit":true},{"type":"swipe","x1":10,"y1":20,"x2":100,"y2":200,"holdStartMs":120,"holdEndMs":80}],"repeat":3}"""),
+        )
+        assertEquals(9, comboItems.size)
+        assertEquals("type", comboItems[1].step.type)
+        assertEquals(120L, comboItems[2].step.holdStartMs)
+
+        val burstItems = CommandValidator.parseCombo(obj("""{"x":200,"y":300,"count":2,"intervalMs":20,"repeat":3}"""))
+        assertEquals(6, burstItems.size)
+
+        assertThrows(IllegalArgumentException::class.java) {
+            CommandValidator.parseCombo(obj("""{"steps":[{"type":"wait","durationMs":100}],"repeat":21}"""))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            CommandValidator.parseCombo(obj("""{"steps":[{"type":"wait","durationMs":20000}],"repeat":4}"""))
+        }
+    }
 }

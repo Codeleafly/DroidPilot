@@ -27,18 +27,19 @@ export const INPUT_HELP = {
   move: `Usage: omnipilot move (--x <int> --y <int> | --waypoints '[[x,y],...]') [--duration 250] [--curve <int>] [--human] [--jitter <px>] [--target <dev>] [--json]\n`,
   scroll: `Usage: omnipilot scroll [--x <int> --y <int>] (--direction up|down|left|right [--amount 3] | --dx <int> --dy <int>) [--duration 200] [--human] [--target <dev>] [--json]\n`,
   'long-press': `Usage: omnipilot long-press --x <int> --y <int> [--duration 600] [--human] [--jitter <px>] [--target <dev>] [--json]\n`,
-  swipe: `Usage: omnipilot swipe --x1 <int> --y1 <int> --x2 <int> --y2 <int> [--duration 300] [--human] [--curve <int>] [--jitter <px>] [--target <dev>] [--json]\n`,
-  pinch: `Usage: omnipilot pinch --x <int> --y <int> --scale <float> [--spread 250] [--duration 350] [--target <dev>] [--json]\n`,
+  swipe: `Usage: omnipilot swipe --x1 <int> --y1 <int> --x2 <int> --y2 <int> [--duration 300] [--hold-start-ms 0] [--hold-end-ms 0] [--human] [--curve <int>] [--jitter <px>] [--target <dev>] [--json]\n`,
+  drag: `Usage: omnipilot drag --x1 <int> --y1 <int> --x2 <int> --y2 <int> [--duration 300] [--hold-start-ms 150] [--hold-end-ms 100] [--human] [--curve <int>] [--jitter <px>] [--target <dev>] [--json]\n`,
+  pinch: `Usage: omnipilot pinch --x <int> --y <int> --scale <float> [--spread 250] [--duration 350] [--human] [--target <dev>] [--json]\n`,
   gesture: `Usage: omnipilot gesture (--strokes '<json>' | --segments '<json>') [--smooth] [--target <dev>] [--json]\n`,
   'multi-tap': `Usage: omnipilot multi-tap (--points '[[x1,y1],[x2,y2],...]' | --point x,y --point x,y ...) [--duration 50] [--stagger-ms 0] [--human] [--jitter <px>] [--target <dev>] [--json]\n`,
   joystick: `Usage: omnipilot joystick --x <int> --y <int> (--angle <deg> --distance <px> | --dx <int> --dy <int> | --waypoints '[[x,y],...]') [--move-ms 120] [--hold-ms 500] [--buttons '<json>'] [--human] [--jitter <px>] [--target <dev>] [--json]
   Angle convention: 0=right, 90=up, 180=left, 270=down.\n`,
   'two-finger-swipe': `Usage: omnipilot two-finger-swipe --x1 <int> --y1 <int> --x2 <int> --y2 <int> [--spacing 140] [--duration 350] [--human] [--jitter <px>] [--target <dev>] [--json]\n`,
   rotate: `Usage: omnipilot rotate --x <int> --y <int> --angle <deg> [--radius 200] [--start-angle 0] [--duration 400] [--human] [--target <dev>] [--json]\n`,
-  combo: `Usage: omnipilot combo (--steps '<json>' | --x <int> --y <int> --count <1..50> [--interval-ms 40] [--duration-ms 30] [--jitter <px>] [--human]) [--target <dev>] [--json]
-  Step types: tap, click, move, scroll, swipe, multi_tap, wait, key, joystick (max ${MAX_COMBO_STEPS} steps, 60s cap).\n`,
+  combo: `Usage: omnipilot combo (--steps '<json>' | --x <int> --y <int> --count <1..50> [--interval-ms 40] [--duration-ms 30] [--jitter <px>] [--human]) [--repeat <1..20>] [--target <dev>] [--json]
+  Step types: tap, click, move, scroll, swipe, multi_tap, wait, key, type, joystick (max ${MAX_COMBO_STEPS} steps, 60s cap).\n`,
   'rapid-tap': `Usage: omnipilot rapid-tap --x <int> --y <int> [--count 5] [--interval-ms 40] [--duration-ms 30] [--jitter <px>] [--human] [--target <dev>] [--json]\n`,
-  type: `Usage: omnipilot type --text "<string>" [--clear] [--submit] [--mode auto|paste|step] [--delay-ms <ms>] [--target <dev>] [--json]\n`,
+  type: `Usage: omnipilot type --text "<string>" [--clear] [--submit] [--mode auto|paste|step] [--delay-ms <ms>] [--human] [--target <dev>] [--json]\n`,
   key: `Usage: omnipilot key --key <KEY|MOD+KEY> [--action press|down|up] [--repeat 1] [--human] [--target <dev>] [--json]
   Examples: --key HOME | --key CTRL+W | --key CTRL+SHIFT+T | --key ALT+TAB | --key UP | --key F5\n`,
   hotkey: `Usage: omnipilot hotkey --keys <MOD+KEY> [--action press|down|up] [--repeat 1] [--human] [--target <dev>] [--json]
@@ -257,19 +258,21 @@ export async function runScrollCommand(args) {
   });
 }
 
-export async function runSwipeCommand(args) {
+export async function runSwipeCommand(args, { isDrag = false } = {}) {
   const { values } = parseCommandArgs(args, {
     x1: { type: 'string' },
     y1: { type: 'string' },
     x2: { type: 'string' },
     y2: { type: 'string' },
     duration: { type: 'string', default: '300' },
+    'hold-start-ms': { type: 'string' },
+    'hold-end-ms': { type: 'string' },
     human: { type: 'boolean', default: false },
     curve: { type: 'string' },
     jitter: { type: 'string' },
   });
   if (values.help) {
-    process.stdout.write(INPUT_HELP.swipe);
+    process.stdout.write(isDrag ? INPUT_HELP.drag : INPUT_HELP.swipe);
     return;
   }
 
@@ -278,13 +281,29 @@ export async function runSwipeCommand(args) {
   const x2 = parseIntOpt(values.x2, 'x2', { min: 0, max: 100_000, required: true });
   const y2 = parseIntOpt(values.y2, 'y2', { min: 0, max: 100_000, required: true });
   const durationMs = parseIntOpt(values.duration, 'duration', { min: 1, max: 60_000 });
+  const holdStartMs = parseIntOpt(values['hold-start-ms'], 'hold-start-ms', {
+    min: 0,
+    max: 30_000,
+    defaultValue: isDrag ? 150 : undefined,
+  });
+  const holdEndMs = parseIntOpt(values['hold-end-ms'], 'hold-end-ms', {
+    min: 0,
+    max: 30_000,
+    defaultValue: isDrag ? 100 : undefined,
+  });
   const curve = parseIntOpt(values.curve, 'curve', { min: -2_000, max: 2_000 });
   const jitter = parseIntOpt(values.jitter, 'jitter', { min: 0, max: 200 });
 
   const params = { x1, y1, x2, y2, durationMs };
+  if (holdStartMs !== undefined) params.holdStartMs = holdStartMs;
+  if (holdEndMs !== undefined) params.holdEndMs = holdEndMs;
   if (values.human) params.human = true;
   if (curve !== undefined) params.curve = curve;
   if (jitter !== undefined) params.jitter = jitter;
+
+  const holdSuffix = (holdStartMs || holdEndMs)
+    ? ` (holdStart=${holdStartMs ?? 0}ms, holdEnd=${holdEndMs ?? 0}ms)`
+    : '';
 
   await sendInputAction({
     action: 'swipe',
@@ -292,8 +311,9 @@ export async function runSwipeCommand(args) {
     target: values.target,
     json: values.json,
     rawTimeout: values.timeout,
-    estimateDurationMs: () => estimateHumanDurationUpperBound(durationMs, values.human),
-    message: `Swiped (${x1}, ${y1}) -> (${x2}, ${y2}) in ${durationMs}ms`,
+    estimateDurationMs: () =>
+      (holdStartMs ?? 0) + estimateHumanDurationUpperBound(durationMs, values.human) + (holdEndMs ?? 0),
+    message: `${isDrag ? 'Dragged' : 'Swiped'} (${x1}, ${y1}) -> (${x2}, ${y2}) in ${durationMs}ms${holdSuffix}`,
   });
 }
 
@@ -304,6 +324,7 @@ export async function runPinchCommand(args) {
     scale: { type: 'string' },
     spread: { type: 'string', default: '250' },
     duration: { type: 'string', default: '350' },
+    human: { type: 'boolean', default: false },
   });
   if (values.help) {
     process.stdout.write(INPUT_HELP.pinch);
@@ -316,13 +337,16 @@ export async function runPinchCommand(args) {
   const spread = parseIntOpt(values.spread, 'spread', { min: 10, max: 10_000 });
   const durationMs = parseIntOpt(values.duration, 'duration', { min: 10, max: 60_000 });
 
+  const params = { x, y, scale, spread, durationMs };
+  if (values.human) params.human = true;
+
   await sendInputAction({
     action: 'pinch',
-    params: { x, y, scale, spread, durationMs },
+    params,
     target: values.target,
     json: values.json,
     rawTimeout: values.timeout,
-    estimateDurationMs: () => durationMs,
+    estimateDurationMs: () => estimateHumanDurationUpperBound(durationMs, values.human),
     message: `Pinched at (${x}, ${y}) scale=${scale} spread=${spread} in ${durationMs}ms`,
   });
 }
@@ -601,8 +625,15 @@ function estimateStepsMs(steps) {
         total += estimateHumanDurationUpperBound(s.durationMs ?? 150, Boolean(s.human));
         break;
       case 'swipe':
-        total += estimateHumanDurationUpperBound(s.durationMs ?? 300, Boolean(s.human));
+        total += (s.holdStartMs ?? 0) + estimateHumanDurationUpperBound(s.durationMs ?? 300, Boolean(s.human)) + (s.holdEndMs ?? 0);
         break;
+      case 'type': {
+        const mode = s.mode ?? 'auto';
+        const effDelay = s.delayMs ?? (mode === 'step' ? 35 : (s.human && mode !== 'paste' ? 42 : 0));
+        const len = typeof s.text === 'string' ? Array.from(s.text).length : 0;
+        total += len * (effDelay + (s.human ? 30 : 0));
+        break;
+      }
       case 'multi_tap':
         total +=
           (Array.isArray(s.points) ? Math.max(0, s.points.length - 1) : 0) * ((s.staggerMs ?? 0) + (s.human ? 14 : 0)) +
@@ -641,6 +672,7 @@ export async function runComboCommand(args, { isRapidTap = false } = {}) {
         'duration-ms': { type: 'string', default: '30' },
         jitter: { type: 'string' },
         human: { type: 'boolean', default: false },
+        repeat: { type: 'string', default: '1' },
       };
 
   const { values } = parseCommandArgs(args, options);
@@ -649,6 +681,7 @@ export async function runComboCommand(args, { isRapidTap = false } = {}) {
     return;
   }
 
+  const repeat = isRapidTap ? 1 : parseIntOpt(values.repeat, 'repeat', { min: 1, max: 20 });
   let params;
   let estimateDurationMs;
   let message;
@@ -659,8 +692,9 @@ export async function runComboCommand(args, { isRapidTap = false } = {}) {
     }
     const steps = parseJsonOpt(values.steps, 'steps');
     params = { steps };
-    estimateDurationMs = () => estimateStepsMs(steps);
-    message = `Executed combo sequence (${Array.isArray(steps) ? steps.length : 0} steps)`;
+    if (repeat > 1) params.repeat = repeat;
+    estimateDurationMs = () => estimateStepsMs(steps) * repeat;
+    message = `Executed combo sequence (${Array.isArray(steps) ? steps.length : 0} steps${repeat > 1 ? `, x${repeat}` : ''})`;
   } else {
     const x = parseIntOpt(values.x, 'x', { min: 0, max: 100_000, required: true });
     const y = parseIntOpt(values.y, 'y', { min: 0, max: 100_000, required: true });
@@ -672,8 +706,11 @@ export async function runComboCommand(args, { isRapidTap = false } = {}) {
     params = { x, y, count, intervalMs, durationMs };
     if (values.human) params.human = true;
     if (jitter !== undefined) params.jitter = jitter;
-    estimateDurationMs = () => count * estimateHumanDurationUpperBound(durationMs, values.human) + (count - 1) * intervalMs;
-    message = `Rapid-tapped (${x}, ${y}) x${count} (interval=${intervalMs}ms, duration=${durationMs}ms)`;
+    if (repeat > 1) params.repeat = repeat;
+    estimateDurationMs = () =>
+      repeat * (count * estimateHumanDurationUpperBound(durationMs, values.human) + (count - 1) * intervalMs) +
+      (repeat - 1) * intervalMs;
+    message = `Rapid-tapped (${x}, ${y}) x${count}${repeat > 1 ? ` (repeat=${repeat})` : ''} (interval=${intervalMs}ms, duration=${durationMs}ms)`;
   }
 
   await sendInputAction({
@@ -694,6 +731,7 @@ export async function runTypeCommand(args) {
     submit: { type: 'boolean', default: false },
     mode: { type: 'string', default: 'auto' },
     'delay-ms': { type: 'string' },
+    human: { type: 'boolean', default: false },
   });
   if (values.help) {
     process.stdout.write(INPUT_HELP.type);
@@ -723,8 +761,10 @@ export async function runTypeCommand(args) {
   };
   if (mode !== 'auto') params.mode = mode;
   if (delayMs > 0 || values['delay-ms'] !== undefined) params.delayMs = delayMs;
+  if (values.human) params.human = true;
 
   const charCount = Array.from(values.text).length;
+  const effDelay = values['delay-ms'] !== undefined ? delayMs : (mode === 'step' ? 35 : (values.human && mode !== 'paste' ? 42 : 0));
 
   await sendInputAction({
     action: 'type',
@@ -732,8 +772,8 @@ export async function runTypeCommand(args) {
     target: values.target,
     json: values.json,
     rawTimeout: values.timeout,
-    estimateDurationMs: () => (mode === 'step' ? charCount * (delayMs + 25) : 0),
-    message: `Typed ${values.text.length} character(s) via ${mode}${values.submit ? ' and submitted' : ''}`,
+    estimateDurationMs: () => ((mode === 'step' || (values.human && mode !== 'paste')) ? charCount * (effDelay + 40) : 0),
+    message: `Typed ${values.text.length} character(s) via ${mode}${values.human ? ' (human)' : ''}${values.submit ? ' and submitted' : ''}`,
   });
 }
 

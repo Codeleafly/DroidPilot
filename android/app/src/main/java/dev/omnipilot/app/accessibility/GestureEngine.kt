@@ -21,6 +21,7 @@ import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 import kotlin.math.sign
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -315,6 +316,206 @@ object GestureEngine {
             endY = clampY((cy + endHalf).toFloat(), screenHeight),
         )
         return PinchVectors(f1, f2)
+    }
+
+    /**
+     * Computes two finger strokes for [pinch], adding subtle Bezier curvature,
+     * contact stagger, spread variance, and human timing when [human] is true.
+     */
+    fun computePinchStrokes(
+        centerX: Int,
+        centerY: Int,
+        scale: Double,
+        spread: Int,
+        durationMs: Long,
+        human: Boolean = false,
+        screenWidth: Int,
+        screenHeight: Int,
+        random: Random = Random.Default,
+    ): List<PlannedStroke> {
+        require(durationMs in 10L..MAX_STROKE_DURATION_MS) {
+            "pinch durationMs must be in 10..$MAX_STROKE_DURATION_MS."
+        }
+        val effCenter = if (human) {
+            computeJitteredPoint(centerX.toFloat(), centerY.toFloat(), 4, screenWidth, screenHeight, random)
+        } else {
+            clampVec(centerX.toFloat(), centerY.toFloat(), screenWidth, screenHeight)
+        }
+        val effSpread = if (human) {
+            (spread * (0.90 + random.nextDouble() * 0.20)).roundToInt().coerceIn(10, 10_000)
+        } else {
+            spread
+        }
+        val vectors = computePinchVectors(
+            effCenter.x.roundToInt(),
+            effCenter.y.roundToInt(),
+            scale,
+            effSpread,
+            screenWidth,
+            screenHeight,
+        )
+        val effDuration = if (human) computeHumanDuration(durationMs, true, random) else durationMs
+        val staggerMs = if (human && effDuration >= 40L) random.nextLong(5L, 18L) else 0L
+        val d1 = effDuration
+        val d2 = max(10L, effDuration - staggerMs)
+
+        fun buildFingerStroke(seg: StrokeSegment, startOffset: Long, dur: Long, bowSign: Float): PlannedStroke {
+            val p0 = Vec2(seg.startX, seg.startY)
+            val p2 = Vec2(seg.endX, seg.endY)
+            if (!human) {
+                return PlannedStroke(points = listOf(p0, p2), startMs = startOffset, durationMs = dur)
+            }
+            val dx = p2.x - p0.x
+            val dy = p2.y - p0.y
+            val dist = hypot(dx, dy)
+            if (dist < 4f) {
+                return PlannedStroke(points = listOf(p0, p2), startMs = startOffset, durationMs = dur)
+            }
+            val perpX = -dy / dist
+            val perpY = dx / dist
+            val bow = bowSign * (dist * (0.04f + random.nextFloat() * 0.06f)).coerceIn(3f, 28f)
+            val tMid = 0.44f + random.nextFloat() * 0.12f
+            val ctrl = clampVec(p0.x + dx * tMid + perpX * bow, p0.y + dy * tMid + perpY * bow, screenWidth, screenHeight)
+            return PlannedStroke(
+                points = listOf(p0, ctrl, p2),
+                startMs = startOffset,
+                durationMs = dur,
+                smooth = true,
+                isQuadraticControl = true,
+            )
+        }
+
+        val flipStart = human && random.nextBoolean()
+        val f1Start = if (flipStart) staggerMs else 0L
+        val f2Start = if (flipStart) 0L else staggerMs
+        val f1Dur = if (flipStart) d2 else d1
+        val f2Dur = if (flipStart) d1 else d2
+        return listOf(
+            buildFingerStroke(vectors.finger1, f1Start, f1Dur, if (random.nextBoolean()) 1f else -1f),
+            buildFingerStroke(vectors.finger2, f2Start, f2Dur, if (random.nextBoolean()) 1f else -1f),
+        )
+    }
+
+    /**
+     * Builds segmented strokes for [swipe] supporting optional touch-and-hold phases
+     * ([holdStartMs] before drag and [holdEndMs] before lift) using AccessibilityService
+     * stroke continuation.
+     */
+    fun buildSwipeSegments(
+        x1: Int,
+        y1: Int,
+        x2: Int,
+        y2: Int,
+        durationMs: Long,
+        holdStartMs: Long = 0L,
+        holdEndMs: Long = 0L,
+        curve: Int? = null,
+        jitter: Int? = null,
+        human: Boolean = false,
+        screenWidth: Int,
+        screenHeight: Int,
+        random: Random = Random.Default,
+    ): List<List<PlannedStroke>> {
+        require(holdStartMs in 0L..30_000L) { "Swipe holdStartMs must be in 0..30000." }
+        require(holdEndMs in 0L..30_000L) { "Swipe holdEndMs must be in 0..30000." }
+        require(holdStartMs + durationMs + holdEndMs <= MAX_STROKE_DURATION_MS) {
+            "Swipe holdStartMs + durationMs + holdEndMs exceeds ${MAX_STROKE_DURATION_MS}ms."
+        }
+        val mainStroke = computeSwipeTrajectory(
+            x1 = x1,
+            y1 = y1,
+            x2 = x2,
+            y2 = y2,
+            durationMs = durationMs,
+            curve = curve,
+            jitter = jitter,
+            human = human,
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
+            random = random,
+        )
+        if (holdStartMs <= 0L && holdEndMs <= 0L) {
+            return listOf(listOf(mainStroke))
+        }
+        val effHoldStart = if (holdStartMs > 0L) {
+            computeHumanDuration(holdStartMs, human, random).coerceIn(1L, 30_000L)
+        } else {
+            0L
+        }
+        val remainingCap = max(1L, MAX_STROKE_DURATION_MS - effHoldStart - mainStroke.durationMs)
+        val effHoldEnd = if (holdEndMs > 0L) {
+            computeHumanDuration(holdEndMs, human, random).coerceIn(1L, min(30_000L, remainingCap))
+        } else {
+            0L
+        }
+        val startPt = mainStroke.points.first()
+        val endPt = mainStroke.points.last()
+        val segments = ArrayList<List<PlannedStroke>>(3)
+        if (effHoldStart > 0L) {
+            segments.add(
+                listOf(
+                    PlannedStroke(
+                        id = "drag_start",
+                        points = listOf(startPt),
+                        startMs = 0L,
+                        durationMs = effHoldStart,
+                        willContinue = true,
+                    ),
+                ),
+            )
+        }
+        segments.add(
+            listOf(
+                mainStroke.copy(
+                    id = if (effHoldEnd > 0L) "drag_move" else null,
+                    continuesFrom = if (effHoldStart > 0L) "drag_start" else null,
+                    willContinue = effHoldEnd > 0L,
+                ),
+            ),
+        )
+        if (effHoldEnd > 0L) {
+            segments.add(
+                listOf(
+                    PlannedStroke(
+                        continuesFrom = "drag_move",
+                        points = listOf(endPt),
+                        startMs = 0L,
+                        durationMs = effHoldEnd,
+                        willContinue = false,
+                    ),
+                ),
+            )
+        }
+        return segments
+    }
+
+    /**
+     * Computes realistic inter-keystroke delay in milliseconds, adding natural
+     * word/punctuation pauses and slight speedup on repeated identical characters.
+     */
+    fun computeHumanTypeStepDelayMs(
+        baseDelayMs: Long,
+        currentGrapheme: String,
+        nextGrapheme: String?,
+        human: Boolean,
+        random: Random = Random.Default,
+    ): Long {
+        if (!human) return baseDelayMs.coerceIn(0L, 2_000L)
+        val base = if (baseDelayMs <= 0L) 42L else baseDelayMs.coerceIn(1L, 2_000L)
+        var delay = base * (0.65 + random.nextDouble() * 0.75)
+        if (nextGrapheme != null && currentGrapheme == nextGrapheme && currentGrapheme.isNotBlank()) {
+            delay *= 0.72
+        }
+        when (currentGrapheme) {
+            " ", "\t" -> delay += 18 + random.nextInt(46)
+            ".", ",", "!", "?", ";", ":", "\n" -> delay += 28 + random.nextInt(66)
+        }
+        val nextFirst = nextGrapheme?.firstOrNull()
+        if (nextFirst != null && (nextFirst.isUpperCase() || nextFirst.isDigit())) {
+            delay += 8 + random.nextInt(22)
+        }
+        val capMs = max(1_200L, base * 3L)
+        return delay.roundToLong().coerceIn(8L, capMs)
     }
 
     private fun fitSegment1D(center: Int, delta: Int, maxCoord: Int): Pair<Int, Int> {
@@ -1321,13 +1522,17 @@ object GestureEngine {
         human: Boolean = false,
         curve: Int? = null,
         jitter: Int? = null,
+        holdStartMs: Long = 0L,
+        holdEndMs: Long = 0L,
     ): Boolean {
-        val planned = computeSwipeTrajectory(
+        val segments = buildSwipeSegments(
             x1 = x1,
             y1 = y1,
             x2 = x2,
             y2 = y2,
             durationMs = durationMs,
+            holdStartMs = holdStartMs,
+            holdEndMs = holdEndMs,
             curve = curve,
             jitter = jitter,
             human = human,
@@ -1336,7 +1541,7 @@ object GestureEngine {
         )
         return dispatchPlannedSegments(
             service = service,
-            segments = listOf(listOf(planned)),
+            segments = segments,
             screenWidth = screenWidth,
             screenHeight = screenHeight,
         )
@@ -1351,27 +1556,17 @@ object GestureEngine {
         durationMs: Long,
         screenWidth: Int,
         screenHeight: Int,
+        human: Boolean = false,
     ): Boolean {
-        require(durationMs in 10L..MAX_STROKE_DURATION_MS) {
-            "pinch durationMs must be in 10..$MAX_STROKE_DURATION_MS."
-        }
-        val vectors = computePinchVectors(centerX, centerY, scale, spread, screenWidth, screenHeight)
-        val clampedDuration = durationMs
-        val strokes = listOf(
-            PlannedStroke(
-                points = listOf(
-                    Vec2(vectors.finger1.startX, vectors.finger1.startY),
-                    Vec2(vectors.finger1.endX, vectors.finger1.endY),
-                ),
-                durationMs = clampedDuration,
-            ),
-            PlannedStroke(
-                points = listOf(
-                    Vec2(vectors.finger2.startX, vectors.finger2.startY),
-                    Vec2(vectors.finger2.endX, vectors.finger2.endY),
-                ),
-                durationMs = clampedDuration,
-            ),
+        val strokes = computePinchStrokes(
+            centerX = centerX,
+            centerY = centerY,
+            scale = scale,
+            spread = spread,
+            durationMs = durationMs,
+            human = human,
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
         )
         return dispatchPlannedSegments(service, listOf(strokes), screenWidth, screenHeight)
     }
