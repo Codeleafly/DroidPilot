@@ -3,8 +3,10 @@ package dev.omnipilot.app
 import dev.omnipilot.app.protocol.AuthResponseMsg
 import dev.omnipilot.app.protocol.BinaryFrameCodec
 import dev.omnipilot.app.protocol.BinaryFrameMetadata
+import dev.omnipilot.app.protocol.Capabilities
 import dev.omnipilot.app.protocol.ComboStepSpec
 import dev.omnipilot.app.protocol.DeviceStatusMsg
+import dev.omnipilot.app.protocol.ErrorCodes
 import dev.omnipilot.app.protocol.GestureSegmentSpec
 import dev.omnipilot.app.protocol.PermissionsState
 import dev.omnipilot.app.protocol.ProtocolJson
@@ -59,25 +61,43 @@ class ProtocolCodecTest {
         assertTrue(segments[0].strokes[0].smooth)
         assertEquals("s1", segments[1].strokes[0].continuesFrom)
 
-        val comboRaw = """[{"type":"joystick","x":240,"y":1800,"angle":90,"distance":150,"buttons":[{"x":900,"y":1750,"atMs":100,"durationMs":60}]},{"type":"wait","durationMs":120},{"type":"key","key":"DPAD_CENTER"}]"""
+        val comboRaw = """[{"type":"joystick","x":240,"y":1800,"angle":90,"distance":150,"buttons":[{"x":900,"y":1750,"atMs":100,"durationMs":60}]},{"type":"wait","durationMs":120},{"type":"key","key":"CTRL+W","action":"press","repeat":2},{"type":"click","x":100,"y":200,"button":"right","clicks":1},{"type":"scroll","direction":"down","amount":3}]"""
         val steps = ProtocolJson.json.decodeFromString<List<ComboStepSpec>>(comboRaw)
-        assertEquals(3, steps.size)
+        assertEquals(5, steps.size)
         assertEquals(1, steps[0].buttons?.size)
-        assertEquals("DPAD_CENTER", steps[2].key)
+        assertEquals("CTRL+W", steps[2].key)
+        assertEquals("press", steps[2].action)
+        assertEquals(2, steps[2].repeat)
+        assertEquals("right", steps[3].button)
+        assertEquals("down", steps[4].direction)
     }
 
     @Test
-    fun outboundMessages_encodePlatformAndroidDefault() {
+    fun outboundMessages_encodePlatformCapabilitiesAndImeState() {
+        assertEquals("ERR_UNSUPPORTED", ErrorCodes.ERR_UNSUPPORTED)
+
+        val caps = Capabilities.android(imeActive = true)
+        assertTrue("click" in caps)
+        assertTrue("scroll" in caps)
+        assertTrue("hotkey" in caps)
+        assertTrue("ime" in caps)
+        assertTrue("windows" !in caps)
+        assertTrue("shell" !in caps)
+
         val authJson = ProtocolJson.json.encodeToString(
             AuthResponseMsg(
                 deviceId = "dev-1",
                 deviceName = "Pixel",
                 sdkInt = 34,
+                osVersion = "14",
                 appVersion = "1.0.0",
+                capabilities = caps,
                 hmac = "abc",
             ),
         )
         assertTrue(authJson.contains(""""platform":"android""""))
+        assertTrue(authJson.contains(""""capabilities":["""))
+        assertTrue(authJson.contains(""""hotkey""""))
 
         val statusJson = ProtocolJson.json.encodeToString(
             DeviceStatusMsg(
@@ -88,6 +108,8 @@ class ProtocolCodecTest {
                     storage = false,
                     audioRecord = false,
                     notification = true,
+                    imeEnabled = true,
+                    imeActive = true,
                 ),
                 screen = ScreenInfo(1080, 2400, 420, 0),
                 activePackage = null,
@@ -96,8 +118,12 @@ class ProtocolCodecTest {
                 deviceName = "Pixel",
                 appVersion = "1.0.0",
                 flavor = "github",
+                capabilities = caps,
             ),
         )
         assertTrue(statusJson.contains(""""platform":"android""""))
+        assertTrue(statusJson.contains(""""imeEnabled":true"""))
+        assertTrue(statusJson.contains(""""imeActive":true"""))
+        assertTrue(statusJson.contains(""""capabilities":["""))
     }
 }

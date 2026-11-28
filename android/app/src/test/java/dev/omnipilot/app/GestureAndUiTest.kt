@@ -117,4 +117,33 @@ class GestureAndUiTest {
         loud[1] = 0x20
         assertFalse(InternalAudioRecorder.isAudioBufferSilent(loud))
     }
+
+    @Test
+    fun uiTreeSerializer_rankNodeHitsAtSelectsDeepestSmallestVisibleNode() {
+        val base = RawUiNode(
+            text = "",
+            contentDesc = "",
+            resourceId = "",
+            className = "android.widget.FrameLayout",
+            bounds = BoundsDto(0, 0, 1080, 2400),
+            clickable = false,
+            longClickable = false,
+            editable = false,
+            scrollable = false,
+            checkable = false,
+            checked = false,
+            focused = false,
+            enabled = true,
+            visibleToUser = true,
+        )
+        val nodes = listOf(
+            base,
+            base.copy(bounds = BoundsDto(50, 400, 1000, 600), clickable = true),
+            base.copy(text = "Send", bounds = BoundsDto(800, 450, 960, 550), clickable = true),
+            base.copy(text = "Hidden", bounds = BoundsDto(800, 450, 960, 550), visibleToUser = false),
+        )
+        val hits = UiTreeSerializer.rankNodeHitsAt(nodes, 850, 500)
+        assertEquals(listOf(2, 1, 0), hits)
+        assertTrue(UiTreeSerializer.rankNodeHitsAt(nodes, 1050, 2350) == listOf(0))
+    }
 }

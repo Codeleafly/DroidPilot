@@ -21,6 +21,7 @@ import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sign
 import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.random.Random
@@ -40,6 +41,13 @@ data class StrokeSegment(
 data class PinchVectors(
     val finger1: StrokeSegment,
     val finger2: StrokeSegment,
+)
+
+data class ScrollSwipeVectors(
+    val x1: Int,
+    val y1: Int,
+    val x2: Int,
+    val y2: Int,
 )
 
 data class PlannedStroke(
@@ -307,6 +315,90 @@ object GestureEngine {
             endY = clampY((cy + endHalf).toFloat(), screenHeight),
         )
         return PinchVectors(f1, f2)
+    }
+
+    private fun fitSegment1D(center: Int, delta: Int, maxCoord: Int): Pair<Int, Int> {
+        if (delta == 0 || maxCoord <= 0) {
+            val clamped = center.coerceIn(0, max(0, maxCoord))
+            return clamped to clamped
+        }
+        var start = center - delta / 2
+        var end = start + delta
+        val minVal = min(start, end)
+        if (minVal < 0) {
+            start -= minVal
+            end -= minVal
+        }
+        val maxVal = max(start, end)
+        if (maxVal > maxCoord) {
+            val shift = maxVal - maxCoord
+            start -= shift
+            end -= shift
+        }
+        return start.coerceIn(0, maxCoord) to end.coerceIn(0, maxCoord)
+    }
+
+    /**
+     * Maps scroll direction (`up`/`down`/`left`/`right` + `amount`) or `dx`/`dy`
+     * into touchscreen swipe endpoints centered around `(x, y)` or screen center.
+     * Note: scrolling content `down` (`dy > 0`) drags the finger UP (`y2 < y1`).
+     */
+    fun computeScrollSwipe(
+        x: Int?,
+        y: Int?,
+        direction: String?,
+        amount: Int,
+        dx: Int?,
+        dy: Int?,
+        screenWidth: Int,
+        screenHeight: Int,
+    ): ScrollSwipeVectors? {
+        var effDx = dx ?: 0
+        var effDy = dy ?: 0
+        when (direction) {
+            "up" -> {
+                effDx = 0
+                effDy = -amount.coerceIn(1, 100)
+            }
+            "down" -> {
+                effDx = 0
+                effDy = amount.coerceIn(1, 100)
+            }
+            "left" -> {
+                effDx = -amount.coerceIn(1, 100)
+                effDy = 0
+            }
+            "right" -> {
+                effDx = amount.coerceIn(1, 100)
+                effDy = 0
+            }
+        }
+        if (effDx == 0 && effDy == 0) return null
+
+        val safeW = max(1, screenWidth)
+        val safeH = max(1, screenHeight)
+        val cx = (x ?: safeW / 2).coerceIn(0, safeW - 1)
+        val cy = (y ?: safeH / 2).coerceIn(0, safeH - 1)
+
+        val stepX = (safeW * 0.12).roundToInt().coerceIn(40, 220)
+        val stepY = (safeH * 0.11).roundToInt().coerceIn(40, 280)
+        val maxSpanX = (safeW * 0.68).roundToInt().coerceAtLeast(min(safeW - 1, 80))
+        val maxSpanY = (safeH * 0.68).roundToInt().coerceAtLeast(min(safeH - 1, 80))
+
+        val fingerDeltaX = if (effDx == 0) {
+            0
+        } else {
+            -effDx.sign * (abs(effDx) * stepX).coerceIn(min(safeW - 1, 40), maxSpanX)
+        }
+        val fingerDeltaY = if (effDy == 0) {
+            0
+        } else {
+            -effDy.sign * (abs(effDy) * stepY).coerceIn(min(safeH - 1, 40), maxSpanY)
+        }
+
+        val (x1, x2) = fitSegment1D(cx, fingerDeltaX, safeW - 1)
+        val (y1, y2) = fitSegment1D(cy, fingerDeltaY, safeH - 1)
+        return ScrollSwipeVectors(x1, y1, x2, y2)
     }
 
     fun computeMultiTapStrokes(
@@ -1158,6 +1250,62 @@ object GestureEngine {
             segments = listOf(listOf(PlannedStroke(points = listOf(pos), startMs = 0L, durationMs = effDuration))),
             screenWidth = screenWidth,
             screenHeight = screenHeight,
+        )
+    }
+
+    suspend fun click(
+        service: AccessibilityService,
+        x: Int,
+        y: Int,
+        button: String = "left",
+        clicks: Int = 1,
+        durationMs: Long = 50L,
+        screenWidth: Int,
+        screenHeight: Int,
+        human: Boolean = false,
+        jitter: Int? = null,
+        random: Random = Random.Default,
+    ): Boolean {
+        val count = clicks.coerceIn(1, 5)
+        val effDur = if (button == "right") max(durationMs, 600L) else durationMs
+        for (i in 0 until count) {
+            if (SafetyGate.isPaused.value) throw PausedByUserException()
+            val ok = tap(service, x, y, effDur, screenWidth, screenHeight, human, jitter)
+            if (!ok) return false
+            if (i < count - 1) {
+                val gapMs = if (human) random.nextLong(50L, 90L) else 65L
+                if (!SafetyGate.awaitDelayUnlessPaused(gapMs)) throw PausedByUserException()
+            }
+        }
+        return true
+    }
+
+    suspend fun scroll(
+        service: AccessibilityService,
+        x: Int?,
+        y: Int?,
+        direction: String?,
+        amount: Int,
+        dx: Int?,
+        dy: Int?,
+        durationMs: Long,
+        screenWidth: Int,
+        screenHeight: Int,
+        human: Boolean = false,
+    ): Boolean {
+        val vec = computeScrollSwipe(x, y, direction, amount, dx, dy, screenWidth, screenHeight)
+            ?: return true
+        val effDur = durationMs.coerceIn(50L, MAX_STROKE_DURATION_MS)
+        return swipe(
+            service = service,
+            x1 = vec.x1,
+            y1 = vec.y1,
+            x2 = vec.x2,
+            y2 = vec.y2,
+            durationMs = effDur,
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
+            human = human,
         )
     }
 

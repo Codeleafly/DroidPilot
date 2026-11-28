@@ -16,10 +16,13 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.AudioManager
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
+import android.view.KeyEvent
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -31,6 +34,7 @@ import dev.omnipilot.app.accessibility.ComboPlanner
 import dev.omnipilot.app.accessibility.ComboRunner
 import dev.omnipilot.app.accessibility.ComboStepExecutor
 import dev.omnipilot.app.accessibility.GestureEngine
+import dev.omnipilot.app.accessibility.KeyFallbackResult
 import dev.omnipilot.app.accessibility.PilotAccessibilityService
 import dev.omnipilot.app.capture.AudioBlockedException
 import dev.omnipilot.app.capture.InternalAudioRecorder
@@ -39,9 +43,12 @@ import dev.omnipilot.app.capture.ScreenCaptureManager
 import dev.omnipilot.app.files.FlavorStorageImpl
 import dev.omnipilot.app.files.StorageBridge
 import dev.omnipilot.app.files.StoragePermissionException
+import dev.omnipilot.app.ime.KeyCodeMapper
+import dev.omnipilot.app.ime.OmniPilotImeService
 import dev.omnipilot.app.network.ConnectionState
 import dev.omnipilot.app.network.ConnectionUiStatus
 import dev.omnipilot.app.network.PilotWsClient
+import dev.omnipilot.app.protocol.Capabilities
 import dev.omnipilot.app.protocol.CmdErrorDto
 import dev.omnipilot.app.protocol.ComboStepSpec
 import dev.omnipilot.app.protocol.CommandValidator
@@ -49,6 +56,7 @@ import dev.omnipilot.app.protocol.DeviceStatusMsg
 import dev.omnipilot.app.protocol.ErrorCodes
 import dev.omnipilot.app.protocol.PermissionsState
 import dev.omnipilot.app.protocol.ProtocolJson
+import dev.omnipilot.app.protocol.ValidatedKey
 import dev.omnipilot.app.security.HmacAuth
 import dev.omnipilot.app.security.PausedByUserException
 import dev.omnipilot.app.security.SafetyGate
@@ -73,6 +81,8 @@ import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
 import java.io.FileNotFoundException
 import java.time.Instant
+import kotlin.math.roundToInt
+import kotlin.random.Random
 
 class PilotForegroundService : Service() {
 
@@ -161,6 +171,16 @@ class PilotForegroundService : Service() {
                 if (isForegroundStarted) {
                     updateNotification()
                 }
+                pushDeviceStatus()
+            }
+        }
+        serviceScope.launch {
+            OmniPilotImeService.isImeActive.collectLatest {
+                pushDeviceStatus()
+            }
+        }
+        serviceScope.launch {
+            PilotAccessibilityService.isConnected.collectLatest {
                 pushDeviceStatus()
             }
         }
@@ -432,6 +452,10 @@ class PilotForegroundService : Service() {
         nm.notify(CONFIRM_NOTIFICATION_ID, notif)
     }
 
+    private fun isImeEffectivelyActive(): Boolean {
+        return OmniPilotImeService.isImeActive.value || OmniPilotImeService.isImeSelected(this)
+    }
+
     private fun collectPermissionsState(): PermissionsState {
         val notifOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
@@ -445,6 +469,8 @@ class PilotForegroundService : Service() {
             storage = storageBridge.getStatus(this).granted,
             audioRecord = audioOk,
             notification = notifOk,
+            imeEnabled = OmniPilotImeService.isImeEnabled(this),
+            imeActive = isImeEffectivelyActive(),
         )
     }
 
@@ -455,6 +481,7 @@ class PilotForegroundService : Service() {
 
     private fun pushDeviceStatus() {
         val screen = ScreenCaptureManager.getScreenInfo(this)
+        val imeActive = isImeEffectivelyActive()
         val msg = DeviceStatusMsg(
             paused = SafetyGate.isPaused.value,
             permissions = collectPermissionsState(),
@@ -465,6 +492,7 @@ class PilotForegroundService : Service() {
             deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
             appVersion = BuildConfig.VERSION_NAME,
             flavor = BuildConfig.FLAVOR_NAME,
+            capabilities = Capabilities.android(imeActive = imeActive),
         )
         wsClient.sendDeviceStatus(msg)
     }
@@ -489,17 +517,25 @@ class PilotForegroundService : Service() {
             val data: JsonElement = when (command) {
                 "device_info" -> {
                     val screen = ScreenCaptureManager.getScreenInfo(this)
+                    val imeEnabled = OmniPilotImeService.isImeEnabled(this)
+                    val imeSelected = OmniPilotImeService.isImeSelected(this)
+                    val imeActive = isImeEffectivelyActive()
                     buildJsonObject {
                         put("deviceName", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
                         put("manufacturer", Build.MANUFACTURER)
                         put("model", Build.MODEL)
                         put("sdkInt", Build.VERSION.SDK_INT)
+                        put("osVersion", Build.VERSION.RELEASE)
                         put("release", Build.VERSION.RELEASE)
                         put("flavor", BuildConfig.FLAVOR_NAME)
                         put("appVersion", BuildConfig.VERSION_NAME)
                         put("batteryLevel", getBatteryLevel())
                         put("activePackage", PilotAccessibilityService.instance?.getCurrentPackage() ?: "")
                         put("paused", SafetyGate.isPaused.value)
+                        put("imeEnabled", imeEnabled)
+                        put("imeSelected", imeSelected)
+                        put("imeActive", imeActive)
+                        put("capabilities", ProtocolJson.json.encodeToJsonElement(Capabilities.android(imeActive = imeActive)))
                         put("screen", ProtocolJson.json.encodeToJsonElement(screen))
                         put("permissions", ProtocolJson.json.encodeToJsonElement(collectPermissionsState()))
                     }
@@ -562,6 +598,58 @@ class PilotForegroundService : Service() {
                     val screen = ScreenCaptureManager.getScreenInfo(this)
                     val ok = GestureEngine.tap(acc, req.x, req.y, req.durationMs, screen.width, screen.height, req.human, req.jitter)
                     buildJsonObject { put("dispatched", ok); put("x", req.x); put("y", req.y) }
+                }
+
+                "click" -> {
+                    val req = CommandValidator.parseClick(params)
+                    val acc = requireAccessibility()
+                    val screen = ScreenCaptureManager.getScreenInfo(this)
+                    val ok = GestureEngine.click(
+                        service = acc,
+                        x = req.x,
+                        y = req.y,
+                        button = req.button,
+                        clicks = req.clicks,
+                        durationMs = req.durationMs,
+                        screenWidth = screen.width,
+                        screenHeight = screen.height,
+                        human = req.human,
+                        jitter = req.jitter,
+                    )
+                    buildJsonObject {
+                        put("dispatched", ok)
+                        put("x", req.x)
+                        put("y", req.y)
+                        put("button", req.button)
+                        put("clicks", req.clicks)
+                    }
+                }
+
+                "move" -> {
+                    val req = CommandValidator.parseMove(params)
+                    val acc = requireAccessibility()
+                    val (ok, tx, ty) = executeMove(acc, req.x, req.y, req.waypoints)
+                    buildJsonObject { put("dispatched", ok); put("x", tx); put("y", ty) }
+                }
+
+                "scroll" -> {
+                    val req = CommandValidator.parseScroll(params)
+                    val acc = requireAccessibility()
+                    val screen = ScreenCaptureManager.getScreenInfo(this)
+                    val ok = GestureEngine.scroll(
+                        service = acc,
+                        x = req.x,
+                        y = req.y,
+                        direction = req.direction,
+                        amount = req.amount,
+                        dx = req.dx,
+                        dy = req.dy,
+                        durationMs = req.durationMs,
+                        screenWidth = screen.width,
+                        screenHeight = screen.height,
+                        human = req.human,
+                    )
+                    buildJsonObject { put("dispatched", ok) }
                 }
 
                 "swipe" -> {
@@ -643,7 +731,6 @@ class PilotForegroundService : Service() {
 
                 "combo" -> {
                     val items = CommandValidator.parseCombo(params)
-                    val acc = requireAccessibility()
                     val screen = ScreenCaptureManager.getScreenInfo(this)
                     val runResult = ComboRunner.execute(
                         items = items,
@@ -652,7 +739,7 @@ class PilotForegroundService : Service() {
                             override suspend fun executeStep(step: ComboStepSpec): Boolean {
                                 return when (step.type) {
                                     "tap" -> GestureEngine.tap(
-                                        acc,
+                                        requireAccessibility(),
                                         step.x!!,
                                         step.y!!,
                                         step.durationMs ?: 50L,
@@ -661,8 +748,42 @@ class PilotForegroundService : Service() {
                                         step.human,
                                         step.jitter,
                                     )
+                                    "click" -> {
+                                        val btn = step.button ?: "left"
+                                        GestureEngine.click(
+                                            service = requireAccessibility(),
+                                            x = step.x!!,
+                                            y = step.y!!,
+                                            button = btn,
+                                            clicks = step.clicks ?: 1,
+                                            durationMs = step.durationMs ?: if (btn == "right") 600L else 50L,
+                                            screenWidth = screen.width,
+                                            screenHeight = screen.height,
+                                            human = step.human,
+                                            jitter = step.jitter,
+                                        )
+                                    }
+                                    "move" -> executeMove(
+                                        requireAccessibility(),
+                                        step.x,
+                                        step.y,
+                                        step.waypoints,
+                                    ).first
+                                    "scroll" -> GestureEngine.scroll(
+                                        service = requireAccessibility(),
+                                        x = step.x,
+                                        y = step.y,
+                                        direction = step.direction,
+                                        amount = step.amount ?: 3,
+                                        dx = step.dx,
+                                        dy = step.dy,
+                                        durationMs = step.durationMs ?: 200L,
+                                        screenWidth = screen.width,
+                                        screenHeight = screen.height,
+                                        human = step.human,
+                                    )
                                     "swipe" -> GestureEngine.swipe(
-                                        acc,
+                                        requireAccessibility(),
                                         step.x1!!,
                                         step.y1!!,
                                         step.x2!!,
@@ -675,7 +796,7 @@ class PilotForegroundService : Service() {
                                         step.jitter,
                                     )
                                     "multi_tap" -> GestureEngine.multiTap(
-                                        acc,
+                                        requireAccessibility(),
                                         step.points!!,
                                         step.durationMs ?: 50L,
                                         step.staggerMs,
@@ -684,11 +805,20 @@ class PilotForegroundService : Service() {
                                         screen.width,
                                         screen.height,
                                     )
-                                    "key" -> withContext(Dispatchers.Main) {
-                                        acc.performNamedGlobalAction(step.key!!)
+                                    "key" -> {
+                                        val parsed = KeyCodeMapper.parseKeyCombo(step.key!!)
+                                        executeKey(
+                                            ValidatedKey(
+                                                canonical = parsed.canonical,
+                                                tokens = parsed.tokens,
+                                                action = step.action ?: "press",
+                                                repeat = step.repeat ?: 1,
+                                                human = step.human,
+                                            ),
+                                        )
                                     }
                                     "joystick" -> GestureEngine.joystick(
-                                        service = acc,
+                                        service = requireAccessibility(),
                                         x = step.x!!,
                                         y = step.y!!,
                                         angleDeg = step.angle,
@@ -718,27 +848,30 @@ class PilotForegroundService : Service() {
 
                 "type" -> {
                     val req = CommandValidator.parseType(params)
-                    val acc = requireAccessibility()
-                    val ok = acc.typeText(req.text, req.clear, req.submit, req.mode, req.delayMs)
-                    buildJsonObject { put("typed", ok); put("length", req.text.length); put("mode", req.mode) }
+                    val (ok, method) = executeType(
+                        text = req.text,
+                        clear = req.clear,
+                        submit = req.submit,
+                        mode = req.mode,
+                        delayMs = req.delayMs,
+                        human = req.human,
+                    )
+                    buildJsonObject {
+                        put("typed", ok)
+                        put("length", req.text.length)
+                        put("mode", req.mode)
+                        put("method", method)
+                    }
                 }
 
                 "key" -> {
-                    val normalizedKey = CommandValidator.parseKey(params)
-                    val repeatCount = CommandValidator.parseKeyRepeat(params)
-                    val acc = requireAccessibility()
-                    var ok = true
-                    for (idx in 0 until repeatCount) {
-                        val stepOk = withContext(Dispatchers.Main) {
-                            acc.performNamedGlobalAction(normalizedKey)
-                        }
-                        if (!stepOk) ok = false
-                        if (idx < repeatCount - 1) delay(40L)
-                    }
+                    val req = CommandValidator.parseKey(params)
+                    val ok = executeKey(req)
                     buildJsonObject {
                         put("performed", ok)
-                        put("key", normalizedKey)
-                        put("repeat", repeatCount)
+                        put("key", req.canonical)
+                        put("action", req.action)
+                        put("repeat", req.repeat)
                     }
                 }
 
@@ -750,9 +883,9 @@ class PilotForegroundService : Service() {
                                 ?: throw IllegalArgumentException("Invalid component format: ${req.component}")
                             Intent().setComponent(cn)
                         }
-                        req.packageName != null -> packageManager.getLaunchIntentForPackage(req.packageName)
+                        req.packageName != null -> resolveLaunchIntent(req.packageName)
                             ?: throw IllegalArgumentException("App not installed or not launchable: ${req.packageName}")
-                        else -> throw IllegalArgumentException("launch requires packageName or component")
+                        else -> throw IllegalArgumentException("launch requires packageName, component, or app")
                     }
                     launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     try {
@@ -878,6 +1011,12 @@ class PilotForegroundService : Service() {
                     buildJsonObject { put("path", path); put("created", created) }
                 }
 
+                "windows", "shell" -> {
+                    throw UnsupportedOperationException(
+                        "Desktop window/shell commands are not supported on Android (zero-ADB policy).",
+                    )
+                }
+
                 else -> throw IllegalArgumentException("Unknown command: $command")
             }
 
@@ -892,6 +1031,7 @@ class PilotForegroundService : Service() {
                 is AudioBlockedException -> ErrorCodes.ERR_AUDIO_BLOCKED_BY_APP
                 is StoragePermissionException -> ErrorCodes.ERR_STORAGE_PERMISSION
                 is UserDeniedException -> ErrorCodes.ERR_USER_DENIED
+                is UnsupportedOperationException -> ErrorCodes.ERR_UNSUPPORTED
                 is SerializationException,
                 is IllegalArgumentException,
                 is FileNotFoundException,
@@ -906,6 +1046,186 @@ class PilotForegroundService : Service() {
                 error = CmdErrorDto(code, t.message ?: "Command failed"),
             )
         }
+    }
+
+    private suspend fun executeMove(
+        acc: PilotAccessibilityService,
+        x: Int?,
+        y: Int?,
+        waypoints: List<List<Float>>?,
+    ): Triple<Boolean, Int, Int> {
+        val (tx, ty) = if (x != null && y != null) {
+            x to y
+        } else {
+            val last = waypoints!!.last()
+            last[0].roundToInt() to last[1].roundToInt()
+        }
+        val ok = withContext(Dispatchers.Main) { acc.focusNodeAt(tx, ty) }
+        return Triple(ok, tx, ty)
+    }
+
+    private suspend fun executeType(
+        text: String,
+        clear: Boolean,
+        submit: Boolean,
+        mode: String,
+        delayMs: Long,
+        human: Boolean,
+    ): Pair<Boolean, String> {
+        val ime = OmniPilotImeService.instance
+        val acc = PilotAccessibilityService.instance
+        if (ime != null) {
+            var hasIc = ime.hasInputConnection()
+            if (!hasIc && acc != null) {
+                val focused = withContext(Dispatchers.Main) { acc.ensureEditableFocused() }
+                if (focused) {
+                    delay(60L)
+                    hasIc = ime.hasInputConnection()
+                }
+            }
+            if (hasIc) {
+                val imeOk = ime.typeTextViaIme(text, clear, submit, mode, delayMs, human)
+                if (imeOk) return true to "ime"
+            }
+        }
+        if (acc != null) {
+            val accOk = acc.typeText(text, clear, submit, mode, delayMs, human)
+            return accOk to "accessibility"
+        }
+        if (ime == null) {
+            throw AccessibilityDisabledException()
+        }
+        return false to "ime"
+    }
+
+    private suspend fun executeKey(req: ValidatedKey): Boolean {
+        val combo = req.toParsedCombo()
+        val isSingle = combo.tokens.size == 1
+        val singleToken = if (isSingle) combo.tokens[0] else null
+
+        if (req.action == "press" && singleToken != null && singleToken in KeyCodeMapper.GLOBAL_ACTION_KEYS) {
+            val acc = requireAccessibility()
+            var ok = true
+            for (idx in 0 until req.repeat) {
+                if (SafetyGate.isPaused.value) throw PausedByUserException()
+                val stepOk = withContext(Dispatchers.Main) {
+                    acc.performNamedGlobalAction(singleToken)
+                }
+                if (!stepOk) ok = false
+                if (idx < req.repeat - 1) {
+                    val gap = if (req.human) Random.nextLong(25L, 65L) else 40L
+                    if (!SafetyGate.awaitDelayUnlessPaused(gap)) throw PausedByUserException()
+                }
+            }
+            return ok
+        }
+
+        if (singleToken != null && singleToken in KeyCodeMapper.MEDIA_KEYS) {
+            return executeMediaKey(singleToken, req.action, req.repeat, req.human)
+        }
+
+        val ime = OmniPilotImeService.instance
+        if (ime != null && ime.hasInputConnection()) {
+            val imeOk = ime.sendKeyCombo(combo, req.action, req.repeat, req.human)
+            if (imeOk) return true
+        }
+
+        val acc = PilotAccessibilityService.instance
+            ?: throw UnsupportedOperationException(
+                "Key/combo '${req.canonical}' requires OmniPilot Keyboard (IME) to be enabled and selected in Android Settings -> Keyboard.",
+            )
+
+        var allOk = true
+        for (idx in 0 until req.repeat) {
+            if (SafetyGate.isPaused.value) throw PausedByUserException()
+            val fallbackRes = withContext(Dispatchers.Main) {
+                acc.performKeyFallback(combo, req.action)
+            }
+            when (fallbackRes) {
+                KeyFallbackResult.Unsupported -> {
+                    throw UnsupportedOperationException(
+                        "Key/combo '${req.canonical}' requires OmniPilot Keyboard (IME) to be enabled and selected in Android Settings -> Keyboard.",
+                    )
+                }
+                is KeyFallbackResult.Executed -> {
+                    if (!fallbackRes.performed) allOk = false
+                }
+            }
+            if (idx < req.repeat - 1) {
+                val gap = if (req.human) Random.nextLong(25L, 65L) else 40L
+                if (!SafetyGate.awaitDelayUnlessPaused(gap)) throw PausedByUserException()
+            }
+        }
+        return allOk
+    }
+
+    private suspend fun executeMediaKey(
+        token: String,
+        action: String,
+        repeat: Int,
+        human: Boolean,
+    ): Boolean {
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
+        val keyCode = KeyCodeMapper.mapKeyCode(token) ?: return false
+        for (idx in 0 until repeat) {
+            if (SafetyGate.isPaused.value) throw PausedByUserException()
+            when (token) {
+                "VOLUME_UP", "VOLUME_DOWN", "VOLUME_MUTE" -> {
+                    if (action != "up") {
+                        val dir = when (token) {
+                            "VOLUME_UP" -> AudioManager.ADJUST_RAISE
+                            "VOLUME_DOWN" -> AudioManager.ADJUST_LOWER
+                            else -> AudioManager.ADJUST_TOGGLE_MUTE
+                        }
+                        audioManager.adjustSuggestedStreamVolume(
+                            dir,
+                            AudioManager.USE_DEFAULT_STREAM_TYPE,
+                            AudioManager.FLAG_SHOW_UI,
+                        )
+                    }
+                }
+                else -> {
+                    val now = SystemClock.uptimeMillis()
+                    if (action == "press" || action == "down") {
+                        audioManager.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
+                    }
+                    if (action == "press" || action == "up") {
+                        if (human && action == "press") {
+                            if (!SafetyGate.awaitDelayUnlessPaused(Random.nextLong(12L, 35L))) {
+                                throw PausedByUserException()
+                            }
+                        }
+                        audioManager.dispatchMediaKeyEvent(
+                            KeyEvent(now, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, keyCode, 0),
+                        )
+                    }
+                }
+            }
+            if (idx < repeat - 1) {
+                val gap = if (human) Random.nextLong(25L, 65L) else 40L
+                if (!SafetyGate.awaitDelayUnlessPaused(gap)) throw PausedByUserException()
+            }
+        }
+        return true
+    }
+
+    private fun resolveLaunchIntent(packageOrName: String): Intent? {
+        packageManager.getLaunchIntentForPackage(packageOrName)?.let { return it }
+        val query = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val activities = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            packageManager.queryIntentActivities(query, PackageManager.ResolveInfoFlags.of(0L))
+        } else {
+            @Suppress("DEPRECATION")
+            packageManager.queryIntentActivities(query, 0)
+        }
+        val needle = packageOrName.trim()
+        val exactMatch = activities.firstOrNull {
+            it.loadLabel(packageManager).toString().equals(needle, ignoreCase = true)
+        } ?: activities.firstOrNull {
+            it.loadLabel(packageManager).toString().contains(needle, ignoreCase = true)
+        }
+        val pkg = exactMatch?.activityInfo?.packageName ?: return null
+        return packageManager.getLaunchIntentForPackage(pkg)
     }
 
     private fun requireAccessibility(): PilotAccessibilityService {

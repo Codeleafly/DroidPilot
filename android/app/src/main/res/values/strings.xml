@@ -7,4 +7,8 @@
     <string name="notification_channel_desc">Persistent remote automation status and 1-tap Pause/Disconnect kill switch</string>
     <string name="confirm_channel_name">OmniPilot Action Approval</string>
     <string name="confirm_channel_desc">Approval prompts for sensitive remote operations</string>
+    <string name="ime_service_label">OmniPilot Keyboard</string>
+    <string name="ime_subtype_label">OmniPilot Remote Input</string>
+    <string name="ime_bar_active">OmniPilot Keyboard Active</string>
+    <string name="ime_switch_keyboard">Switch Keyboard</string>
 </resources>

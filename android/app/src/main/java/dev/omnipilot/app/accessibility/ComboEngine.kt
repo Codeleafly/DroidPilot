@@ -1,5 +1,6 @@
 package dev.omnipilot.app.accessibility
 
+import dev.omnipilot.app.ime.KeyCodeMapper
 import dev.omnipilot.app.protocol.ComboStepSpec
 import dev.omnipilot.app.protocol.CommandValidator
 import dev.omnipilot.app.security.PausedByUserException
@@ -26,11 +27,24 @@ object ComboPlanner {
     const val MAX_COMBO_STEPS = 50
     const val MAX_COMBO_DURATION_MS = 60_000L
 
-    private val allowedStepTypes = setOf("tap", "swipe", "multi_tap", "wait", "key", "joystick")
+    private val allowedStepTypes = setOf(
+        "tap",
+        "click",
+        "move",
+        "scroll",
+        "swipe",
+        "multi_tap",
+        "wait",
+        "key",
+        "joystick",
+    )
 
     fun estimateStepDurationMs(step: ComboStepSpec): Long {
         return when (step.type) {
             "tap" -> step.durationMs ?: 50L
+            "click" -> step.durationMs ?: 50L
+            "move" -> step.durationMs ?: 200L
+            "scroll" -> step.durationMs ?: 150L
             "swipe" -> step.durationMs ?: 300L
             "multi_tap" -> {
                 val count = step.points?.size ?: 2
@@ -100,6 +114,54 @@ object ComboPlanner {
                     require(dur in 1L..MAX_COMBO_DURATION_MS) { "steps[$idx] durationMs out of range." }
                     if (step.jitter != null) require(step.jitter in 0..200) { "steps[$idx] jitter out of range." }
                 }
+                "click" -> {
+                    val x = step.x ?: throw IllegalArgumentException("steps[$idx] click requires x.")
+                    val y = step.y ?: throw IllegalArgumentException("steps[$idx] click requires y.")
+                    require(x in 0..100_000 && y in 0..100_000) { "steps[$idx] click coordinates out of range." }
+                    val btn = step.button ?: "left"
+                    require(btn in CommandValidator.MOUSE_BUTTONS) { "steps[$idx] invalid button '$btn'." }
+                    val clicks = step.clicks ?: 1
+                    require(clicks in 1..5) { "steps[$idx] clicks must be in 1..5." }
+                    val dur = step.durationMs ?: if (btn == "right") 600L else 50L
+                    require(dur in 1L..MAX_COMBO_DURATION_MS) { "steps[$idx] durationMs out of range." }
+                    if (step.jitter != null) require(step.jitter in 0..200) { "steps[$idx] jitter out of range." }
+                }
+                "move" -> {
+                    val hasXY = step.x != null || step.y != null
+                    val hasWay = step.waypoints != null
+                    require(hasXY xor hasWay) { "steps[$idx] move requires either (x, y) or waypoints." }
+                    if (hasXY) {
+                        val x = step.x ?: throw IllegalArgumentException("steps[$idx] move requires x.")
+                        val y = step.y ?: throw IllegalArgumentException("steps[$idx] move requires y.")
+                        require(x in 0..100_000 && y in 0..100_000) { "steps[$idx] move coordinates out of range." }
+                    } else {
+                        CommandValidator.validatePointList(step.waypoints!!, "steps[$idx].waypoints", 1, 100)
+                    }
+                    val dur = step.durationMs ?: 250L
+                    require(dur in 0L..MAX_COMBO_DURATION_MS) { "steps[$idx] durationMs out of range." }
+                    if (step.curve != null) require(step.curve in -2_000..2_000) { "steps[$idx] curve out of range." }
+                    if (step.jitter != null) require(step.jitter in 0..200) { "steps[$idx] jitter out of range." }
+                }
+                "scroll" -> {
+                    require((step.x == null) == (step.y == null)) { "steps[$idx] scroll requires both x and y when positioning." }
+                    if (step.x != null) {
+                        require(step.x in 0..100_000 && step.y!! in 0..100_000) { "steps[$idx] scroll coordinates out of range." }
+                    }
+                    require(step.direction != null || step.dx != null || step.dy != null) {
+                        "steps[$idx] scroll requires direction or dx/dy."
+                    }
+                    if (step.direction != null) {
+                        require(step.direction in CommandValidator.SCROLL_DIRECTIONS) {
+                            "steps[$idx] invalid scroll direction '${step.direction}'."
+                        }
+                        val amt = step.amount ?: 3
+                        require(amt in 1..100) { "steps[$idx] amount must be in 1..100." }
+                    }
+                    if (step.dx != null) require(step.dx in -100..100) { "steps[$idx] dx must be in -100..100." }
+                    if (step.dy != null) require(step.dy in -100..100) { "steps[$idx] dy must be in -100..100." }
+                    val dur = step.durationMs ?: 200L
+                    require(dur in 0L..MAX_COMBO_DURATION_MS) { "steps[$idx] durationMs out of range." }
+                }
                 "swipe" -> {
                     val x1 = step.x1 ?: throw IllegalArgumentException("steps[$idx] swipe requires x1.")
                     val y1 = step.y1 ?: throw IllegalArgumentException("steps[$idx] swipe requires y1.")
@@ -137,9 +199,11 @@ object ComboPlanner {
                 }
                 "key" -> {
                     val rawKey = step.key ?: throw IllegalArgumentException("steps[$idx] key requires non-empty key.")
-                    require(rawKey.uppercase() in CommandValidator.ALLOWED_KEYS) {
-                        "steps[$idx] invalid key '$rawKey'."
-                    }
+                    KeyCodeMapper.parseKeyCombo(rawKey)
+                    val action = step.action ?: "press"
+                    require(action in CommandValidator.KEY_ACTIONS) { "steps[$idx] invalid key action '$action'." }
+                    val repeat = step.repeat ?: 1
+                    require(repeat in 1..50) { "steps[$idx] repeat must be in 1..50." }
                 }
                 "joystick" -> {
                     val jx = step.x ?: throw IllegalArgumentException("steps[$idx] joystick requires x.")

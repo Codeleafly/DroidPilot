@@ -27,7 +27,39 @@ object ErrorCodes {
     const val ERR_STORAGE_PERMISSION = "ERR_STORAGE_PERMISSION"
     const val ERR_INVALID_PAYLOAD = "ERR_INVALID_PAYLOAD"
     const val ERR_UNKNOWN_COMMAND = "ERR_UNKNOWN_COMMAND"
+    const val ERR_UNSUPPORTED = "ERR_UNSUPPORTED"
     const val ERR_INTERNAL = "ERR_INTERNAL"
+}
+
+object Capabilities {
+    val BASE_ANDROID = listOf(
+        "screenshot",
+        "ui_tree",
+        "tap",
+        "click",
+        "move",
+        "scroll",
+        "swipe",
+        "pinch",
+        "multi_tap",
+        "two_finger_swipe",
+        "rotate",
+        "joystick",
+        "gesture",
+        "combo",
+        "type",
+        "key",
+        "hotkey",
+        "launch",
+        "open_url",
+        "clipboard",
+        "files",
+        "audio",
+    )
+
+    fun android(imeActive: Boolean = false): List<String> {
+        return if (imeActive) BASE_ANDROID + "ime" else BASE_ANDROID
+    }
 }
 
 @Serializable
@@ -50,7 +82,9 @@ data class AuthResponseMsg(
     val deviceName: String,
     val platform: String = "android",
     val sdkInt: Int,
+    val osVersion: String? = null,
     val appVersion: String,
+    val capabilities: List<String> = Capabilities.BASE_ANDROID,
     val hmac: String,
 )
 
@@ -84,6 +118,8 @@ data class PermissionsState(
     val storage: Boolean,
     val audioRecord: Boolean,
     val notification: Boolean,
+    val imeEnabled: Boolean = false,
+    val imeActive: Boolean = false,
 )
 
 @Serializable
@@ -99,6 +135,7 @@ data class DeviceStatusMsg(
     val deviceName: String,
     val appVersion: String,
     val flavor: String,
+    val capabilities: List<String> = Capabilities.BASE_ANDROID,
 )
 
 @Serializable
@@ -167,6 +204,10 @@ data class ComboStepSpec(
     val y1: Int? = null,
     val x2: Int? = null,
     val y2: Int? = null,
+    val button: String? = null,
+    val clicks: Int? = null,
+    val direction: String? = null,
+    val amount: Int? = null,
     val durationMs: Long? = null,
     val human: Boolean = false,
     val jitter: Int? = null,
@@ -174,6 +215,8 @@ data class ComboStepSpec(
     val points: List<List<Float>>? = null,
     val staggerMs: Long = 0L,
     val key: String? = null,
+    val action: String? = null,
+    val repeat: Int? = null,
     val angle: Double? = null,
     val distance: Int? = null,
     val dx: Int? = null,

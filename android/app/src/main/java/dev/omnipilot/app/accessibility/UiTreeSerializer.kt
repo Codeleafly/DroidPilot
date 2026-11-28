@@ -44,6 +44,31 @@ object UiTreeSerializer {
         return hasLabel || interactive
     }
 
+    fun rankNodeHitsAt(nodes: List<RawUiNode>, x: Int, y: Int): List<Int> {
+        data class Candidate(val idx: Int, val area: Long, val priority: Int)
+        val matches = ArrayList<Candidate>()
+        for ((idx, node) in nodes.withIndex()) {
+            if (!node.visibleToUser) continue
+            val width = node.bounds.right - node.bounds.left
+            val height = node.bounds.bottom - node.bounds.top
+            if (width <= 0 || height <= 0) continue
+            if (x in node.bounds.left..node.bounds.right && y in node.bounds.top..node.bounds.bottom) {
+                val interactive = node.clickable || node.longClickable || node.editable ||
+                    node.checkable || node.text.isNotBlank() || node.contentDesc.isNotBlank()
+                matches.add(
+                    Candidate(
+                        idx = idx,
+                        area = width.toLong() * height.toLong(),
+                        priority = if (interactive) 0 else 1,
+                    ),
+                )
+            }
+        }
+        return matches
+            .sortedWith(compareBy<Candidate>({ it.area }, { it.priority }, { -it.idx }))
+            .map { it.idx }
+    }
+
     fun serialize(root: AccessibilityNodeInfo?, includeAll: Boolean): List<UiElementDto> {
         if (root == null) return emptyList()
         val rawNodes = mutableListOf<RawUiNode>()

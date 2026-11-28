@@ -554,4 +554,89 @@ class GamingInputAndComboTest {
         jobs.awaitAll()
         assertEquals(25, SafetyGate.recentLogs.value.size)
     }
+
+    @Test
+    fun scrollSwipe_mapsDirectionsAndClampsNearEdges() {
+        val down = GestureEngine.computeScrollSwipe(
+            x = null,
+            y = null,
+            direction = "down",
+            amount = 3,
+            dx = null,
+            dy = null,
+            screenWidth = 1080,
+            screenHeight = 2400,
+        )
+        assertNotNull(down)
+        // Scrolling content down drags finger UP (y2 < y1)
+        assertTrue(down!!.y2 < down.y1)
+        assertEquals(540, down.x1)
+        assertEquals(540, down.x2)
+
+        val up = GestureEngine.computeScrollSwipe(
+            x = null,
+            y = null,
+            direction = "up",
+            amount = 3,
+            dx = null,
+            dy = null,
+            screenWidth = 1080,
+            screenHeight = 2400,
+        )
+        assertNotNull(up)
+        assertTrue(up!!.y2 > up.y1)
+
+        val right = GestureEngine.computeScrollSwipe(
+            x = null,
+            y = null,
+            direction = "right",
+            amount = 2,
+            dx = null,
+            dy = null,
+            screenWidth = 1080,
+            screenHeight = 2400,
+        )
+        assertNotNull(right)
+        assertTrue(right!!.x2 < right.x1)
+
+        val edgeClamped = GestureEngine.computeScrollSwipe(
+            x = 540,
+            y = 2380,
+            direction = "down",
+            amount = 4,
+            dx = null,
+            dy = null,
+            screenWidth = 1080,
+            screenHeight = 2400,
+        )
+        assertNotNull(edgeClamped)
+        assertTrue(edgeClamped!!.y1 in 0..2399 && edgeClamped.y2 in 0..2399)
+        assertTrue(edgeClamped.y1 - edgeClamped.y2 > 300)
+
+        assertNull(
+            GestureEngine.computeScrollSwipe(
+                x = null,
+                y = null,
+                direction = null,
+                amount = 3,
+                dx = 0,
+                dy = 0,
+                screenWidth = 1080,
+                screenHeight = 2400,
+            ),
+        )
+    }
+
+    @Test
+    fun comboPlanner_validatesClickMoveScrollAndKeyComboSteps() {
+        val planned = ComboPlanner.planSteps(
+            listOf(
+                ComboStepSpec(type = "move", x = 300, y = 500),
+                ComboStepSpec(type = "click", x = 300, y = 500, button = "left", clicks = 2),
+                ComboStepSpec(type = "scroll", direction = "down", amount = 3),
+                ComboStepSpec(type = "key", key = "ctrl+w", action = "press", repeat = 1),
+            ),
+        )
+        assertEquals(4, planned.size)
+    }
 }

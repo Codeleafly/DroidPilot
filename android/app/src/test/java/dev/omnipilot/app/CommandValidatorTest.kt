@@ -89,6 +89,25 @@ class CommandValidatorTest {
         assertThrows(IllegalArgumentException::class.java) {
             CommandValidator.parseCombo(obj("""{"steps":[{"type":"key","key":"ALT_F4"}]}"""))
         }
+        // Combo supports click, move, scroll, and combo key steps
+        val desktopParityCombo = CommandValidator.parseCombo(
+            obj(
+                """{"steps":[
+                    {"type":"move","x":300,"y":400},
+                    {"type":"click","x":300,"y":400,"button":"right"},
+                    {"type":"scroll","direction":"down","amount":4},
+                    {"type":"key","key":"ctrl+w","action":"press","repeat":2}
+                ]}""",
+            ),
+        )
+        assertEquals(4, desktopParityCombo.size)
+        // Combo with invalid click button or scroll direction rejected
+        assertThrows(IllegalArgumentException::class.java) {
+            CommandValidator.parseCombo(obj("""{"steps":[{"type":"click","x":10,"y":10,"button":"back"}]}"""))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            CommandValidator.parseCombo(obj("""{"steps":[{"type":"scroll","direction":"diagonal"}]}"""))
+        }
         // Combo with both steps and burst rejected
         assertThrows(IllegalArgumentException::class.java) {
             CommandValidator.parseCombo(obj("""{"steps":[{"type":"tap","x":10,"y":10}],"x":10,"y":10,"count":2}"""))
@@ -122,11 +141,25 @@ class CommandValidatorTest {
             CommandValidator.parseType(obj("""{"text":"hi","delayMs":5000}"""))
         }
 
-        assertEquals("LOCK_SCREEN", CommandValidator.parseKey(obj("""{"key":"lock_screen"}""")))
-        assertEquals(1, CommandValidator.parseKeyRepeat(obj("""{"key":"BACK"}""")))
-        assertEquals(4, CommandValidator.parseKeyRepeat(obj("""{"key":"BACK","repeat":4}""")))
+        val lockKey = CommandValidator.parseKey(obj("""{"key":"lock_screen"}"""))
+        assertEquals("LOCK_SCREEN", lockKey.canonical)
+        assertEquals(listOf("LOCK_SCREEN"), lockKey.tokens)
+        assertEquals("press", lockKey.action)
+        assertEquals(1, lockKey.repeat)
+        assertFalse(lockKey.human)
+
+        val comboKey = CommandValidator.parseKey(obj("""{"key":"ctrl+shift+t","action":"down","repeat":4,"human":true}"""))
+        assertEquals("CTRL+SHIFT+T", comboKey.canonical)
+        assertEquals(listOf("CTRL", "SHIFT", "T"), comboKey.tokens)
+        assertEquals("down", comboKey.action)
+        assertEquals(4, comboKey.repeat)
+        assertTrue(comboKey.human)
+
         assertThrows(IllegalArgumentException::class.java) {
-            CommandValidator.parseKeyRepeat(obj("""{"key":"BACK","repeat":99}"""))
+            CommandValidator.parseKey(obj("""{"key":"BACK","repeat":99}"""))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            CommandValidator.parseKey(obj("""{"key":"BACK","action":"hold"}"""))
         }
         assertThrows(IllegalArgumentException::class.java) {
             CommandValidator.parseKey(obj("""{"key":"NOT_A_KEY"}"""))
@@ -148,8 +181,70 @@ class CommandValidatorTest {
         val launchComp = CommandValidator.parseLaunch(obj("""{"packageName":null,"component":"com.example/.MainActivity"}"""))
         assertNull(launchComp.packageName)
         assertNotNull(launchComp.component)
+        val launchAppFallback = CommandValidator.parseLaunch(obj("""{"packageName":null,"app":"com.whatsapp"}"""))
+        assertEquals("com.whatsapp", launchAppFallback.packageName)
+        assertNull(launchAppFallback.component)
         assertThrows(IllegalArgumentException::class.java) {
             CommandValidator.parseLaunch(obj("""{"packageName":null,"component":"missing_slash"}"""))
+        }
+    }
+
+    @Test
+    fun clickMoveScroll_validateParityParameters() {
+        val leftDouble = CommandValidator.parseClick(obj("""{"x":400,"y":600,"button":"left","clicks":2,"human":true}"""))
+        assertEquals("left", leftDouble.button)
+        assertEquals(2, leftDouble.clicks)
+        assertEquals(50L, leftDouble.durationMs)
+        assertTrue(leftDouble.human)
+
+        val rightClick = CommandValidator.parseClick(obj("""{"x":400,"y":600,"button":"right"}"""))
+        assertEquals("right", rightClick.button)
+        assertEquals(600L, rightClick.durationMs)
+
+        assertThrows(IllegalArgumentException::class.java) {
+            CommandValidator.parseClick(obj("""{"x":400,"y":600,"button":"extra"}"""))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            CommandValidator.parseClick(obj("""{"x":400,"y":600,"clicks":6}"""))
+        }
+
+        val moveXY = CommandValidator.parseMove(obj("""{"x":100,"y":200}"""))
+        assertEquals(100, moveXY.x)
+        assertEquals(200, moveXY.y)
+        assertNull(moveXY.waypoints)
+
+        val moveWp = CommandValidator.parseMove(obj("""{"waypoints":[[10,20],[300,400]],"durationMs":300,"curve":40}"""))
+        assertNull(moveWp.x)
+        assertEquals(2, moveWp.waypoints?.size)
+        assertEquals(40, moveWp.curve)
+
+        assertThrows(IllegalArgumentException::class.java) {
+            CommandValidator.parseMove(obj("""{"x":100,"y":200,"waypoints":[[10,20]]}"""))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            CommandValidator.parseMove(obj("""{"x":100}"""))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            CommandValidator.parseMove(obj("""{}"""))
+        }
+
+        val scrollDir = CommandValidator.parseScroll(obj("""{"direction":"down","amount":5,"x":500,"y":900}"""))
+        assertEquals("down", scrollDir.direction)
+        assertEquals(5, scrollDir.amount)
+        assertEquals(500, scrollDir.x)
+
+        val scrollDelta = CommandValidator.parseScroll(obj("""{"dx":-2,"dy":4}"""))
+        assertEquals(-2, scrollDelta.dx)
+        assertEquals(4, scrollDelta.dy)
+
+        assertThrows(IllegalArgumentException::class.java) {
+            CommandValidator.parseScroll(obj("""{"x":500}"""))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            CommandValidator.parseScroll(obj("""{"direction":"up","amount":150}"""))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            CommandValidator.parseScroll(obj("""{}"""))
         }
     }
 }

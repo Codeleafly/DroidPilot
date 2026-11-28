@@ -21,6 +21,7 @@ import androidx.core.content.ContextCompat
 import dev.omnipilot.app.accessibility.PilotAccessibilityService
 import dev.omnipilot.app.capture.ScreenCaptureManager
 import dev.omnipilot.app.files.StorageStatus
+import dev.omnipilot.app.ime.OmniPilotImeService
 import dev.omnipilot.app.security.SafetyGate
 import dev.omnipilot.app.service.PilotForegroundService
 import dev.omnipilot.app.ui.OmniPilotTheme
@@ -32,6 +33,8 @@ class MainActivity : ComponentActivity() {
     private var allowInsecureWs by mutableStateOf(false)
     private var storageStatusState by mutableStateOf(StorageStatus(false, "Checking..."))
     private var notificationGrantedState by mutableStateOf(true)
+    private var imeEnabledState by mutableStateOf(false)
+    private var imeSelectedState by mutableStateOf(false)
 
     private val requestPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
@@ -68,6 +71,7 @@ class MainActivity : ComponentActivity() {
                 val connStatus by PilotForegroundService.connectionStatus.collectAsState()
                 val isPaused by SafetyGate.isPaused.collectAsState()
                 val accConnected by PilotAccessibilityService.isConnected.collectAsState()
+                val imeServiceActive by OmniPilotImeService.isImeActive.collectAsState()
                 val projGranted by ScreenCaptureManager.hasProjection.collectAsState()
                 val confirmSensitive by SafetyGate.confirmSensitiveActions.collectAsState()
                 val includeAllNodes by SafetyGate.includeNonInteractiveNodes.collectAsState()
@@ -126,6 +130,18 @@ class MainActivity : ComponentActivity() {
                     },
                     notificationGranted = notificationGrantedState,
                     onGrantNotification = { ensureBasePermissions() },
+                    imeEnabled = imeEnabledState,
+                    imeActive = imeSelectedState || imeServiceActive,
+                    onManageIme = {
+                        if (!imeEnabledState) {
+                            OmniPilotImeService.openImeSettings(this)
+                        } else {
+                            OmniPilotImeService.showImePicker(this)
+                        }
+                    },
+                    onOpenImeSettings = {
+                        OmniPilotImeService.openImeSettings(this)
+                    },
                     confirmSensitive = confirmSensitive,
                     onConfirmSensitiveChange = { SafetyGate.setConfirmSensitiveActions(it) },
                     includeAllNodes = includeAllNodes,
@@ -143,6 +159,13 @@ class MainActivity : ComponentActivity() {
         refreshPermissions()
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            refreshPermissions()
+        }
+    }
+
     private fun refreshPermissions() {
         storageStatusState = PilotForegroundService.storageBridge.getStatus(this)
         notificationGrantedState = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -150,6 +173,8 @@ class MainActivity : ComponentActivity() {
         } else {
             true
         }
+        imeEnabledState = OmniPilotImeService.isImeEnabled(this)
+        imeSelectedState = OmniPilotImeService.isImeSelected(this)
     }
 
     private fun ensureBasePermissions() {

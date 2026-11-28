@@ -2,6 +2,7 @@ package dev.omnipilot.app.protocol
 
 import dev.omnipilot.app.accessibility.ComboPlanner
 import dev.omnipilot.app.accessibility.GestureEngine
+import dev.omnipilot.app.ime.KeyCodeMapper
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -21,6 +22,47 @@ data class ValidatedTap(
     val human: Boolean,
     val jitter: Int?,
 )
+
+data class ValidatedClick(
+    val x: Int,
+    val y: Int,
+    val button: String,
+    val clicks: Int,
+    val durationMs: Long,
+    val human: Boolean,
+    val jitter: Int?,
+)
+
+data class ValidatedMove(
+    val x: Int?,
+    val y: Int?,
+    val waypoints: List<List<Float>>?,
+    val durationMs: Long,
+    val curve: Int?,
+    val human: Boolean,
+    val jitter: Int?,
+)
+
+data class ValidatedScroll(
+    val x: Int?,
+    val y: Int?,
+    val direction: String?,
+    val amount: Int,
+    val dx: Int?,
+    val dy: Int?,
+    val durationMs: Long,
+    val human: Boolean,
+)
+
+data class ValidatedKey(
+    val canonical: String,
+    val tokens: List<String>,
+    val action: String,
+    val repeat: Int,
+    val human: Boolean,
+) {
+    fun toParsedCombo(): KeyCodeMapper.ParsedKeyCombo = KeyCodeMapper.parseKeyCombo(canonical)
+}
 
 data class ValidatedSwipe(
     val x1: Int,
@@ -91,6 +133,7 @@ data class ValidatedType(
     val submit: Boolean,
     val mode: String,
     val delayMs: Long,
+    val human: Boolean = false,
 )
 
 data class ValidatedScreenshot(
@@ -114,25 +157,12 @@ data class ValidatedLaunch(
 )
 
 object CommandValidator {
-    val ALLOWED_KEYS = setOf(
-        "HOME",
-        "BACK",
-        "RECENTS",
-        "NOTIFICATIONS",
-        "QUICK_SETTINGS",
-        "POWER_DIALOG",
-        "ENTER",
-        "LOCK_SCREEN",
-        "TAKE_SCREENSHOT",
-        "DPAD_UP",
-        "DPAD_DOWN",
-        "DPAD_LEFT",
-        "DPAD_RIGHT",
-        "DPAD_CENTER",
-        "TAB",
-        "ESCAPE",
-    )
+    val ALLOWED_KEYS: Set<String>
+        get() = KeyCodeMapper.ALLOWED_KEYS
 
+    val MOUSE_BUTTONS = setOf("left", "right", "middle")
+    val KEY_ACTIONS = setOf("press", "down", "up")
+    val SCROLL_DIRECTIONS = setOf("up", "down", "left", "right")
     val TYPE_MODES = setOf("auto", "paste", "step")
     val SCREENSHOT_METHODS = setOf("auto", "accessibility", "projection")
     val AUDIO_SOURCES = setOf("internal", "mic")
@@ -224,6 +254,86 @@ object CommandValidator {
         val human = optBoolean(params, "human", false)
         val jitter = optInt(params, "jitter", 0, 200)
         return ValidatedTap(x, y, durationMs, human, jitter)
+    }
+
+    fun parseClick(params: JsonObject): ValidatedClick {
+        val x = requireInt(params, "x", 0, 100_000)
+        val y = requireInt(params, "y", 0, 100_000)
+        val button = optString(params, "button") ?: "left"
+        require(button in MOUSE_BUTTONS) {
+            "Invalid button '$button'. Allowed: ${MOUSE_BUTTONS.joinToString(", ")}"
+        }
+        val clicks = optInt(params, "clicks", 1, 5) ?: 1
+        val defaultDur = if (button == "right") 600L else 50L
+        val durationMs = optLong(params, "durationMs", 1L, GestureEngine.MAX_STROKE_DURATION_MS) ?: defaultDur
+        val human = optBoolean(params, "human", false)
+        val jitter = optInt(params, "jitter", 0, 200)
+        return ValidatedClick(x, y, button, clicks, durationMs, human, jitter)
+    }
+
+    fun parseMove(params: JsonObject): ValidatedMove {
+        val hasX = !isAbsent(params["x"])
+        val hasY = !isAbsent(params["y"])
+        val hasXY = hasX || hasY
+        val waypointsJson = optArray(params, "waypoints")
+        val hasWaypoints = waypointsJson != null
+        require(hasXY xor hasWaypoints) {
+            "move requires either (x, y) or waypoints, not both."
+        }
+        val x: Int?
+        val y: Int?
+        val waypoints: List<List<Float>>?
+        if (hasXY) {
+            x = requireInt(params, "x", 0, 100_000)
+            y = requireInt(params, "y", 0, 100_000)
+            waypoints = null
+        } else {
+            x = null
+            y = null
+            waypoints = ProtocolJson.json.decodeFromJsonElement<List<List<Float>>>(waypointsJson!!)
+            validatePointList(waypoints, "waypoints", minPoints = 1, maxPoints = 100)
+        }
+        val durationMs = optLong(params, "durationMs", 0L, GestureEngine.MAX_STROKE_DURATION_MS) ?: 250L
+        val curve = optInt(params, "curve", -2_000, 2_000)
+        val human = optBoolean(params, "human", false)
+        val jitter = optInt(params, "jitter", 0, 200)
+        return ValidatedMove(x, y, waypoints, durationMs, curve, human, jitter)
+    }
+
+    fun parseScroll(params: JsonObject): ValidatedScroll {
+        val hasX = !isAbsent(params["x"])
+        val hasY = !isAbsent(params["y"])
+        require(hasX == hasY) { "scroll requires both x and y when positioning." }
+        val x = if (hasX) requireInt(params, "x", 0, 100_000) else null
+        val y = if (hasY) requireInt(params, "y", 0, 100_000) else null
+        val direction = optString(params, "direction")
+        val dx = optInt(params, "dx", -100, 100)
+        val dy = optInt(params, "dy", -100, 100)
+        require(direction != null || dx != null || dy != null) {
+            "scroll requires direction or dx/dy."
+        }
+        val amount = if (direction != null) {
+            require(direction in SCROLL_DIRECTIONS) {
+                "Invalid scroll direction '$direction'. Allowed: up, down, left, right."
+            }
+            optInt(params, "amount", 1, 100) ?: 3
+        } else {
+            optInt(params, "amount", 1, 100) ?: 3
+        }
+        val durationMs = optLong(params, "durationMs", 0L, GestureEngine.MAX_STROKE_DURATION_MS) ?: 200L
+        val human = optBoolean(params, "human", false)
+        return ValidatedScroll(x, y, direction, amount, dx, dy, durationMs, human)
+    }
+
+    fun validatePointList(points: List<List<Float>>, name: String, minPoints: Int, maxPoints: Int) {
+        require(points.size in minPoints..maxPoints) {
+            "$name must contain $minPoints..$maxPoints points."
+        }
+        for (pt in points) {
+            require(pt.size == 2 && pt[0].isFinite() && pt[1].isFinite() && pt[0] in 0f..100_000f && pt[1] in 0f..100_000f) {
+                "Each $name point must be [x, y] in 0..100000."
+            }
+        }
     }
 
     fun parseSwipe(params: JsonObject): ValidatedSwipe {
@@ -375,16 +485,26 @@ object CommandValidator {
         }
         val defaultDelay = if (mode == "step") 35L else 0L
         val delayMs = optLong(params, "delayMs", 0L, 2_000L) ?: defaultDelay
-        return ValidatedType(text, clear, submit, mode, delayMs)
+        val human = optBoolean(params, "human", false)
+        return ValidatedType(text, clear, submit, mode, delayMs, human)
     }
 
-    fun parseKey(params: JsonObject): String {
+    fun parseKey(params: JsonObject): ValidatedKey {
         val raw = requireString(params, "key")
-        val normalized = raw.uppercase()
-        require(normalized in ALLOWED_KEYS) {
-            "Invalid key '$raw'. Allowed: ${ALLOWED_KEYS.joinToString(", ")}"
+        val parsed = KeyCodeMapper.parseKeyCombo(raw)
+        val action = optString(params, "action") ?: "press"
+        require(action in KEY_ACTIONS) {
+            "Invalid action '$action'. Allowed: ${KEY_ACTIONS.joinToString(", ")}"
         }
-        return normalized
+        val repeat = optInt(params, "repeat", 1, 50) ?: 1
+        val human = optBoolean(params, "human", false)
+        return ValidatedKey(
+            canonical = parsed.canonical,
+            tokens = parsed.tokens,
+            action = action,
+            repeat = repeat,
+            human = human,
+        )
     }
 
     fun parseKeyRepeat(params: JsonObject): Int = optInt(params, "repeat", 1, 50) ?: 1
@@ -417,10 +537,11 @@ object CommandValidator {
     }
 
     fun parseLaunch(params: JsonObject): ValidatedLaunch {
-        val pkg = optString(params, "packageName")?.takeIf { it.isNotBlank() }
-        val comp = optString(params, "component")?.takeIf { it.isNotBlank() }
+        val pkg = (optString(params, "packageName")?.takeIf { it.isNotBlank() }
+            ?: optString(params, "app")?.takeIf { it.isNotBlank() })?.trim()
+        val comp = optString(params, "component")?.takeIf { it.isNotBlank() }?.trim()
         require(pkg != null || comp != null) {
-            "launch requires non-empty 'packageName' or 'component'."
+            "launch requires non-empty 'packageName', 'component', or 'app'."
         }
         if (comp != null) {
             require('/' in comp) { "'component' must be in '<package>/<activity>' format." }

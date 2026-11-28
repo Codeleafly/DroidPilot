@@ -71,6 +71,10 @@ fun HomeScreen(
     onManageStorage: () -> Unit,
     notificationGranted: Boolean,
     onGrantNotification: () -> Unit,
+    imeEnabled: Boolean,
+    imeActive: Boolean,
+    onManageIme: () -> Unit,
+    onOpenImeSettings: () -> Unit,
     confirmSensitive: Boolean,
     onConfirmSensitiveChange: (Boolean) -> Unit,
     includeAllNodes: Boolean,
@@ -289,6 +293,26 @@ fun HomeScreen(
                 actionLabel = if (notificationGranted) "Granted" else "Grant",
                 onAction = onGrantNotification,
             )
+            PermissionRow(
+                title = "OmniPilot Keyboard (Optional)",
+                subtitle = when {
+                    imeActive -> "Active — full Ctrl+W & typing in WhatsApp, Chrome & games"
+                    imeEnabled -> "Enabled — tap Select to activate OmniPilot Keyboard"
+                    else -> "Enable for Ctrl+W & typing in WhatsApp, Chrome & games"
+                },
+                granted = imeActive,
+                actionLabel = when {
+                    imeActive -> "Switch"
+                    imeEnabled -> "Select"
+                    else -> "Enable"
+                },
+                onAction = onManageIme,
+            )
+            if (imeEnabled && !imeActive) {
+                TextButton(onClick = onOpenImeSettings) {
+                    Text("Open Keyboard Settings")
+                }
+            }
         }
 
         // Safety & Recent Log Card

@@ -13,6 +13,8 @@ import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.annotation.RequiresApi
+import dev.omnipilot.app.ime.KeyCodeMapper
+import dev.omnipilot.app.protocol.BoundsDto
 import dev.omnipilot.app.protocol.UiElementDto
 import dev.omnipilot.app.security.PausedByUserException
 import dev.omnipilot.app.security.SafetyGate
@@ -30,10 +32,28 @@ import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.math.roundToLong
+import kotlin.random.Random
+
+sealed class KeyFallbackResult {
+    data class Executed(val performed: Boolean) : KeyFallbackResult()
+    data object Unsupported : KeyFallbackResult()
+}
 
 class PilotAccessibilityService : AccessibilityService() {
 
     companion object {
+        private val FALLBACK_SINGLE_KEYS = KeyCodeMapper.GLOBAL_ACTION_KEYS + setOf(
+            "ENTER",
+            "ESCAPE",
+            "TAB",
+            "DPAD_UP",
+            "DPAD_DOWN",
+            "DPAD_LEFT",
+            "DPAD_RIGHT",
+            "DPAD_CENTER",
+        )
+
         @Volatile
         var instance: PilotAccessibilityService? = null
             private set
@@ -101,6 +121,120 @@ class PilotAccessibilityService : AccessibilityService() {
 
     fun getCurrentPackage(): String? {
         return rootInActiveWindow?.packageName?.toString() ?: _activePackage.value
+    }
+
+    fun focusNodeAt(x: Int, y: Int): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val liveNodes = ArrayList<AccessibilityNodeInfo>()
+        val rawNodes = ArrayList<RawUiNode>()
+        collectNodesForHitTest(root, liveNodes, rawNodes, depth = 0)
+        if (rawNodes.isEmpty()) return false
+        val ranked = UiTreeSerializer.rankNodeHitsAt(rawNodes, x, y)
+        for (idx in ranked) {
+            val node = liveNodes[idx]
+            if (node.isAccessibilityFocused) return true
+            if (node.performAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    fun ensureEditableFocused(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        if (findFocusNode(root) != null) return true
+        val editable = findFirstEditable(root) ?: return false
+        return editable.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+    }
+
+    fun performKeyFallback(combo: KeyCodeMapper.ParsedKeyCombo, action: String = "press"): KeyFallbackResult {
+        if (action != "press") return KeyFallbackResult.Unsupported
+        if (combo.tokens.size == 1) {
+            val mapped = when (val token = combo.tokens[0]) {
+                "UP" -> "DPAD_UP"
+                "DOWN" -> "DPAD_DOWN"
+                "LEFT" -> "DPAD_LEFT"
+                "RIGHT" -> "DPAD_RIGHT"
+                else -> token
+            }
+            return if (mapped in FALLBACK_SINGLE_KEYS) {
+                KeyFallbackResult.Executed(performNamedGlobalAction(mapped))
+            } else {
+                KeyFallbackResult.Unsupported
+            }
+        }
+        if (combo.modifiers.size == 1 && combo.modifiers[0] in setOf("CTRL", "LCTRL", "RCTRL")) {
+            val root = rootInActiveWindow ?: return KeyFallbackResult.Executed(false)
+            return when (combo.primaryKey) {
+                "A" -> {
+                    val target = findFocusNode(root) ?: findFirstEditable(root)
+                        ?: return KeyFallbackResult.Executed(false)
+                    val existing = readExistingNodeText(target)
+                    if (existing.isEmpty()) return KeyFallbackResult.Executed(true)
+                    val selArgs = Bundle().apply {
+                        putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
+                        putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, existing.length)
+                    }
+                    KeyFallbackResult.Executed(target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs))
+                }
+                "C" -> {
+                    val target = findFocusNode(root)
+                        ?: root.findFocus(AccessibilityNodeInfo.FOCUS_ACCESSIBILITY)
+                        ?: findFirstEditable(root)
+                        ?: return KeyFallbackResult.Executed(false)
+                    KeyFallbackResult.Executed(target.performAction(AccessibilityNodeInfo.ACTION_COPY))
+                }
+                "V" -> {
+                    val target = findFocusNode(root) ?: findFirstEditable(root)
+                        ?: return KeyFallbackResult.Executed(false)
+                    KeyFallbackResult.Executed(target.performAction(AccessibilityNodeInfo.ACTION_PASTE))
+                }
+                "X" -> {
+                    val target = findFocusNode(root) ?: findFirstEditable(root)
+                        ?: return KeyFallbackResult.Executed(false)
+                    KeyFallbackResult.Executed(target.performAction(AccessibilityNodeInfo.ACTION_CUT))
+                }
+                else -> KeyFallbackResult.Unsupported
+            }
+        }
+        return KeyFallbackResult.Unsupported
+    }
+
+    private fun collectNodesForHitTest(
+        node: AccessibilityNodeInfo,
+        liveOut: MutableList<AccessibilityNodeInfo>,
+        rawOut: MutableList<RawUiNode>,
+        depth: Int,
+    ) {
+        if (depth > 80 || rawOut.size >= 1500) return
+        if (!node.isVisibleToUser) return
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        liveOut.add(node)
+        rawOut.add(
+            RawUiNode(
+                text = node.text?.toString()?.trim().orEmpty(),
+                contentDesc = node.contentDescription?.toString()?.trim().orEmpty(),
+                resourceId = node.viewIdResourceName.orEmpty(),
+                className = node.className?.toString().orEmpty(),
+                bounds = BoundsDto(rect.left, rect.top, rect.right, rect.bottom),
+                clickable = node.isClickable,
+                longClickable = node.isLongClickable,
+                editable = node.isEditable,
+                scrollable = node.isScrollable,
+                checkable = node.isCheckable,
+                checked = node.isChecked,
+                focused = node.isFocused,
+                enabled = node.isEnabled,
+                visibleToUser = true,
+            ),
+        )
+        val count = node.childCount
+        for (i in 0 until count) {
+            if (rawOut.size >= 1500) break
+            val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+            collectNodesForHitTest(child, liveOut, rawOut, depth + 1)
+        }
     }
 
     fun performNamedGlobalAction(key: String): Boolean {
@@ -264,6 +398,7 @@ class PilotAccessibilityService : AccessibilityService() {
         submit: Boolean,
         mode: String = "auto",
         delayMs: Long = 0L,
+        human: Boolean = false,
     ): Boolean {
         if (SafetyGate.isPaused.value) throw PausedByUserException()
 
@@ -306,6 +441,7 @@ class PilotAccessibilityService : AccessibilityService() {
                         basePrefix = basePrefix,
                         text = text,
                         delayMs = delayMs.coerceIn(0L, 2_000L),
+                        human = human,
                     )
                 }
             }
@@ -340,7 +476,12 @@ class PilotAccessibilityService : AccessibilityService() {
         return applied
     }
 
-    private suspend fun typeStepwise(basePrefix: String, text: String, delayMs: Long): Boolean {
+    private suspend fun typeStepwise(
+        basePrefix: String,
+        text: String,
+        delayMs: Long,
+        human: Boolean = false,
+    ): Boolean {
         if (text.isEmpty()) return true
         val chunks = splitUnicodeGraphemes(text)
         var current = basePrefix
@@ -365,9 +506,21 @@ class PilotAccessibilityService : AccessibilityService() {
                 }
             }
             if (!stepOk) return false
-            if (delayMs > 0L && idx < chunks.lastIndex) {
-                val keepGoing = SafetyGate.awaitDelayUnlessPaused(delayMs)
-                if (!keepGoing) throw PausedByUserException()
+            if (idx < chunks.lastIndex) {
+                val effDelay = when {
+                    delayMs <= 0L && human -> Random.nextLong(20L, 60L)
+                    delayMs <= 0L -> 0L
+                    !human -> delayMs
+                    else -> {
+                        val low = (delayMs * 0.7).roundToLong().coerceAtLeast(10L)
+                        val high = (delayMs * 1.4).roundToLong().coerceIn(low, 2_000L)
+                        if (high <= low) low else Random.nextLong(low, high + 1L)
+                    }
+                }
+                if (effDelay > 0L) {
+                    val keepGoing = SafetyGate.awaitDelayUnlessPaused(effDelay)
+                    if (!keepGoing) throw PausedByUserException()
+                }
             }
         }
         return true
