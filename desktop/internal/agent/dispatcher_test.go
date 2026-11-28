@@ -3,8 +3,12 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
 	"testing"
 
+	"github.com/Codeleafly/OmniPilot/desktop/internal/auth"
 	"github.com/Codeleafly/OmniPilot/desktop/internal/files"
 	"github.com/Codeleafly/OmniPilot/desktop/internal/protocol"
 	"github.com/Codeleafly/OmniPilot/desktop/internal/safety"
@@ -34,6 +38,8 @@ func (m *mockSender) SendBinaryPayload(id, kind, mime string, data []byte, sha25
 type mockDriver struct {
 	lastKey   string
 	lastClick protocol.ClickParams
+	focusErr  error
+	clipErr   error
 }
 
 func (m *mockDriver) Platform() string      { return "windows" }
@@ -69,9 +75,17 @@ func (m *mockDriver) Launch(ctx context.Context, p protocol.LaunchParams) (strin
 func (m *mockDriver) OpenURL(ctx context.Context, url string) error             { return nil }
 func (m *mockDriver) ListWindows(ctx context.Context) ([]protocol.WindowInfoDto, error) { return nil, nil }
 func (m *mockDriver) FocusWindow(ctx context.Context, p protocol.WindowsParams) (protocol.WindowInfoDto, error) {
+	if m.focusErr != nil {
+		return protocol.WindowInfoDto{}, m.focusErr
+	}
 	return protocol.WindowInfoDto{Title: "Mock"}, nil
 }
-func (m *mockDriver) GetClipboard(ctx context.Context) (string, error) { return "clip", nil }
+func (m *mockDriver) GetClipboard(ctx context.Context) (string, error) {
+	if m.clipErr != nil {
+		return "", m.clipErr
+	}
+	return "clip", nil
+}
 func (m *mockDriver) SetClipboard(ctx context.Context, text string) error { return nil }
 func (m *mockDriver) RecordAudioWAV(ctx context.Context, durationSec int, source string) (protocol.AudioCaptureResult, error) {
 	return protocol.AudioCaptureResult{WavBytes: []byte("RIFF"), DurationSec: durationSec, Source: source, SampleRate: 44100, Channels: 1}, nil
@@ -123,5 +137,51 @@ func TestDispatcherSafetyPauseShellAndRouting(t *testing.T) {
 	disp.Handle(context.Background(), s5, "5", "device_info", json.RawMessage(`{}`), nil)
 	if !s5.ok {
 		t.Fatalf("expected device_info while paused, got err=%+v", s5.errDto)
+	}
+	gate.SetPaused(false)
+
+	// Error mapping & empty slice non-null JSON checks
+	s6 := &mockSender{}
+	disp.Handle(context.Background(), s6, "6", "nonexistent_cmd", json.RawMessage(`{}`), nil)
+	if s6.ok || s6.errDto == nil || s6.errDto.Code != protocol.ErrUnknownCommand {
+		t.Fatalf("expected ERR_UNKNOWN_COMMAND, got ok=%v err=%+v", s6.ok, s6.errDto)
+	}
+
+	s7 := &mockSender{}
+	disp.Handle(context.Background(), s7, "7", "click", json.RawMessage(`{"x":-5,"y":10}`), nil)
+	if s7.ok || s7.errDto == nil || s7.errDto.Code != protocol.ErrInvalidPayload {
+		t.Fatalf("expected ERR_INVALID_PAYLOAD, got ok=%v err=%+v", s7.ok, s7.errDto)
+	}
+
+	drv.focusErr = fmt.Errorf("%w: no match", protocol.CauseTargetNotFound)
+	s8 := &mockSender{}
+	disp.Handle(context.Background(), s8, "8", "windows", json.RawMessage(`{"action":"focus","title":"Missing"}`), nil)
+	if s8.ok || s8.errDto == nil || s8.errDto.Code != protocol.ErrTargetNotFound {
+		t.Fatalf("expected ERR_TARGET_NOT_FOUND, got ok=%v err=%+v", s8.ok, s8.errDto)
+	}
+
+	drv.clipErr = errors.New("clipboard locked")
+	s9 := &mockSender{}
+	disp.Handle(context.Background(), s9, "9", "clipboard", json.RawMessage(`{"action":"get"}`), nil)
+	if s9.ok || s9.errDto == nil || s9.errDto.Code != protocol.ErrInternal {
+		t.Fatalf("expected ERR_INTERNAL, got ok=%v err=%+v", s9.ok, s9.errDto)
+	}
+
+	s10 := &mockSender{}
+	disp.Handle(context.Background(), s10, "10", "windows", json.RawMessage(`{"action":"list"}`), nil)
+	if !s10.ok {
+		t.Fatalf("windows list failed: %+v", s10.errDto)
+	}
+	rawWin, _ := json.Marshal(s10.data)
+	if !strings.Contains(string(rawWin), `"windows":[]`) {
+		t.Fatalf("expected empty non-null windows slice, got %s", rawWin)
+	}
+
+	payload := []byte("hello-omnipilot")
+	upperSha := strings.ToUpper(auth.Sha256Hex(payload))
+	s11 := &mockSender{}
+	disp.Handle(context.Background(), s11, "11", "files.write", json.RawMessage(fmt.Sprintf(`{"path":"note.txt","sha256":%q}`, upperSha)), payload)
+	if !s11.ok {
+		t.Fatalf("expected case-insensitive sha256 match on files.write, got err=%+v", s11.errDto)
 	}
 }

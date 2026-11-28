@@ -34,6 +34,7 @@ import okio.ByteString.Companion.toByteString
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 enum class ConnectionState {
     DISCONNECTED,
@@ -83,6 +84,7 @@ class PilotWsClient(
 
     @Volatile
     private var webSocket: WebSocket? = null
+    private val socketGeneration = AtomicLong(0L)
     @Volatile
     private var shouldStayConnected = false
     @Volatile
@@ -142,6 +144,7 @@ class PilotWsClient(
 
     fun disconnect(clearCredentials: Boolean = true) {
         shouldStayConnected = false
+        socketGeneration.incrementAndGet()
         reconnectJob?.cancel()
         reconnectJob = null
         cancelActiveCommands()
@@ -229,17 +232,22 @@ class PilotWsClient(
 
     private fun openSocket() {
         val url = endpointUrl ?: return
+        val gen = socketGeneration.incrementAndGet()
         _status.value = ConnectionUiStatus(
             state = if (reconnectAttempt > 0) ConnectionState.RECONNECTING else ConnectionState.CONNECTING,
             host = hostLabel,
         )
 
         val request = Request.Builder().url(url).build()
-        webSocket = client.newWebSocket(
+        val createdWs = client.newWebSocket(
             request,
             object : WebSocketListener() {
                 override fun onOpen(ws: WebSocket, response: Response) {
-                    if (ws !== webSocket) return
+                    if (gen != socketGeneration.get()) {
+                        ws.close(1000, "Superseded")
+                        return
+                    }
+                    webSocket = ws
                     _status.value = ConnectionUiStatus(
                         state = ConnectionState.AUTHENTICATING,
                         host = hostLabel,
@@ -247,12 +255,12 @@ class PilotWsClient(
                 }
 
                 override fun onMessage(ws: WebSocket, text: String) {
-                    if (ws !== webSocket) return
+                    if (gen != socketGeneration.get()) return
                     handleTextMessage(ws, text)
                 }
 
                 override fun onMessage(ws: WebSocket, bytes: ByteString) {
-                    if (ws !== webSocket) return
+                    if (gen != socketGeneration.get()) return
                     handleBinaryMessage(bytes.toByteArray())
                 }
 
@@ -261,14 +269,19 @@ class PilotWsClient(
                 }
 
                 override fun onClosed(ws: WebSocket, code: Int, reason: String) {
-                    handleSocketTerminated(ws, code, reason)
+                    handleSocketTerminated(gen, code, reason)
                 }
 
                 override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
-                    handleSocketTerminated(ws, 1006, t.message ?: "Connection failed")
+                    handleSocketTerminated(gen, 1006, t.message ?: "Connection failed")
                 }
             },
         )
+        if (gen == socketGeneration.get() && shouldStayConnected) {
+            webSocket = createdWs
+        } else {
+            createdWs.close(1000, "Superseded")
+        }
     }
 
     private fun handleTextMessage(ws: WebSocket, text: String) {
@@ -352,10 +365,16 @@ class PilotWsClient(
     private fun handleBinaryMessage(raw: ByteArray) {
         val decoded = runCatching { BinaryFrameCodec.decode(raw) }.getOrNull() ?: return
         val meta = decoded.metadata
-        if (meta.chunkIndex < 0 || meta.totalChunks < 1 || meta.chunkIndex >= meta.totalChunks) return
+        if (meta.chunkIndex < 0 || meta.totalChunks < 1 || meta.totalChunks > 100_000 || meta.chunkIndex >= meta.totalChunks) return
         val id = meta.id
         if (incomingChunks.size >= 64 && !incomingChunks.containsKey(id)) return
-        incomingTotals[id] = meta.totalChunks
+        val prevTotal = incomingTotals.putIfAbsent(id, meta.totalChunks)
+        if (prevTotal != null && prevTotal != meta.totalChunks) {
+            incomingChunks.remove(id)
+            incomingTotals.remove(id)
+            incomingExpectedSha.remove(id)
+            return
+        }
         if (!meta.sha256.isNullOrBlank()) {
             incomingExpectedSha[id] = meta.sha256
         }
@@ -363,8 +382,8 @@ class PilotWsClient(
         map[meta.chunkIndex] = decoded.payload
     }
 
-    private fun handleSocketTerminated(ws: WebSocket, code: Int, reason: String) {
-        if (ws !== webSocket) return
+    private fun handleSocketTerminated(gen: Long, code: Int, reason: String) {
+        if (gen != socketGeneration.get()) return
         webSocket = null
         cancelActiveCommands()
         incomingChunks.clear()

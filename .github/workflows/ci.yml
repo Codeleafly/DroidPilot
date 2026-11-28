@@ -56,9 +56,10 @@ jobs:
             exit 1
           fi
 
-      - name: Run Go tests and build desktop agent
+      - name: Run Go vet, tests, and build desktop agent
         working-directory: desktop
         run: |
+          go vet ./...
           go test ./...
           go build ./cmd/omnipilot-agent
 

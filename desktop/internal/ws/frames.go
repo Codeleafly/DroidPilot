@@ -227,10 +227,11 @@ func (p *FrameParser) tryParseOne() (bool, byte, []byte, bool, error) {
 	if masked {
 		maskLen = 4
 	}
-	totalLen := offset + maskLen + int(payloadLen)
-	if len(p.buf) < totalLen {
+	needed := uint64(offset+maskLen) + payloadLen
+	if uint64(len(p.buf)) < needed {
 		return false, 0, nil, false, nil
 	}
+	totalLen := int(needed)
 
 	payload := make([]byte, int(payloadLen))
 	raw := p.buf[offset+maskLen : totalLen]
@@ -244,10 +245,21 @@ func (p *FrameParser) tryParseOne() (bool, byte, []byte, bool, error) {
 	}
 
 	if totalLen == len(p.buf) {
-		p.buf = p.buf[:0]
+		if cap(p.buf) > 1024*1024 {
+			p.buf = nil
+		} else {
+			p.buf = p.buf[:0]
+		}
 	} else {
+		rem := len(p.buf) - totalLen
 		copy(p.buf, p.buf[totalLen:])
-		p.buf = p.buf[:len(p.buf)-totalLen]
+		if cap(p.buf) > 1024*1024 && rem <= 64*1024 {
+			shrunk := make([]byte, rem)
+			copy(shrunk, p.buf[:rem])
+			p.buf = shrunk
+		} else {
+			p.buf = p.buf[:rem]
+		}
 	}
 	return fin, opcode, payload, true, nil
 }

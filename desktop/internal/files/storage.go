@@ -41,6 +41,11 @@ func NewBridge(rootDir string) (*Bridge, error) {
 
 func (b *Bridge) Root() string { return b.root }
 
+func (b *Bridge) withinRoot(target string) bool {
+	rel, err := filepath.Rel(b.root, target)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
 func (b *Bridge) resolveSafe(relativePath string, checkExistingSymlinks bool) (string, error) {
 	if strings.ContainsRune(relativePath, '\x00') {
 		return "", fmt.Errorf("%w: NUL byte in path", ErrStoragePermission)
@@ -54,36 +59,44 @@ func (b *Bridge) resolveSafe(relativePath string, checkExistingSymlinks bool) (s
 	}
 	clean := filepath.Clean(candidate)
 
-	rel, err := filepath.Rel(b.root, clean)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+	if !b.withinRoot(clean) {
 		return "", fmt.Errorf("%w: path escapes root directory: %s", ErrStoragePermission, relativePath)
 	}
 
-	if checkExistingSymlinks {
-		if realTarget, err := filepath.EvalSymlinks(clean); err == nil {
-			relReal, rerr := filepath.Rel(b.root, realTarget)
-			if rerr != nil || relReal == ".." || strings.HasPrefix(relReal, ".."+string(filepath.Separator)) {
+	if linfo, lerr := os.Lstat(clean); lerr == nil {
+		realTarget, rerr := filepath.EvalSymlinks(clean)
+		if rerr != nil {
+			if linfo.Mode()&os.ModeSymlink != 0 {
+				return "", fmt.Errorf("%w: dangling symlink not allowed: %s", ErrStoragePermission, relativePath)
+			}
+		} else {
+			if !b.withinRoot(realTarget) {
 				return "", fmt.Errorf("%w: symlink escapes root directory: %s", ErrStoragePermission, relativePath)
 			}
-			return realTarget, nil
-		}
-	} else {
-		// Walk nearest existing ancestor to prevent writing through an escaping symlink
-		cur := filepath.Dir(clean)
-		for {
-			if realAncestor, err := filepath.EvalSymlinks(cur); err == nil {
-				relAnc, rerr := filepath.Rel(b.root, realAncestor)
-				if rerr != nil || relAnc == ".." || strings.HasPrefix(relAnc, ".."+string(filepath.Separator)) {
-					return "", fmt.Errorf("%w: ancestor symlink escapes root: %s", ErrStoragePermission, relativePath)
-				}
-				break
+			if checkExistingSymlinks || linfo.Mode()&os.ModeSymlink != 0 {
+				return realTarget, nil
 			}
-			parent := filepath.Dir(cur)
-			if parent == cur {
-				break
-			}
-			cur = parent
 		}
+	}
+
+	// Walk nearest existing ancestor to prevent reading/writing through an escaping or dangling symlink.
+	cur := filepath.Dir(clean)
+	for b.withinRoot(cur) {
+		if _, lerr := os.Lstat(cur); lerr == nil {
+			realAncestor, rerr := filepath.EvalSymlinks(cur)
+			if rerr != nil || !b.withinRoot(realAncestor) {
+				return "", fmt.Errorf("%w: ancestor symlink escapes root: %s", ErrStoragePermission, relativePath)
+			}
+			break
+		}
+		if cur == b.root {
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
 	}
 
 	return clean, nil

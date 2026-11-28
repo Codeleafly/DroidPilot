@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"encoding/json"
+	"errors"
 	"testing"
 )
 
@@ -42,5 +43,55 @@ func TestParseDesktopCommands(t *testing.T) {
 	}
 	if _, err := ParseShell(json.RawMessage(`{"command":"echo hi"}`)); err != nil {
 		t.Fatalf("unexpected shell parse failure: %v", err)
+	}
+	if _, err := ParseMove(json.RawMessage(`{"x":10,"waypoints":[[10,20]]}`)); err == nil || !errors.Is(err, CauseInvalidPayload) {
+		t.Fatalf("expected move conflict error with CauseInvalidPayload, got %v", err)
+	}
+}
+
+func TestParseAdvancedInputs(t *testing.T) {
+	if _, err := ParsePinch(json.RawMessage(`{"scale":1.5}`)); !errors.Is(err, CauseInvalidPayload) {
+		t.Fatalf("expected pinch missing coords error, got %v", err)
+	}
+	if _, err := ParseMultiTap(json.RawMessage(`{"points":[[10,20],[30,40]],"staggerMs":5000,"durationMs":56000}`)); !errors.Is(err, CauseInvalidPayload) {
+		t.Fatalf("expected multi_tap span overflow error, got %v", err)
+	}
+	if _, err := ParseTwoFingerSwipe(json.RawMessage(`{"x1":10,"y1":20,"x2":30,"y2":40,"jitter":250}`)); !errors.Is(err, CauseInvalidPayload) {
+		t.Fatalf("expected two_finger_swipe jitter error, got %v", err)
+	}
+	if _, err := ParseRotate(json.RawMessage(`{"x":100,"y":100,"angle":90,"startAngle":9999}`)); !errors.Is(err, CauseInvalidPayload) {
+		t.Fatalf("expected rotate startAngle range error, got %v", err)
+	}
+
+	joy, err := ParseJoystick(json.RawMessage(`{"x":100,"y":200,"angle":45,"distance":50,"buttons":[{"x":300,"y":400,"atMs":100}]}`))
+	if err != nil {
+		t.Fatalf("unexpected joystick parse failure: %v", err)
+	}
+	if len(joy.Buttons) != 1 || joy.Buttons[0].DurationMs != 50 {
+		t.Fatalf("expected default button durationMs=50, got %+v", joy.Buttons)
+	}
+	if _, err := ParseJoystick(json.RawMessage(`{"x":100,"y":200,"angle":45,"distance":50,"buttons":[{"x":300,"y":400,"atMs":600,"durationMs":100}]}`)); !errors.Is(err, CauseInvalidPayload) {
+		t.Fatalf("expected button overflow error, got %v", err)
+	}
+
+	if _, err := ParseGesture(json.RawMessage(`{"strokes":[{"points":[[1,2],[3,4]],"willContinue":true}]}`)); !errors.Is(err, CauseInvalidPayload) {
+		t.Fatalf("expected non-segment willContinue error, got %v", err)
+	}
+	g, err := ParseGesture(json.RawMessage(`{"segments":[{"strokes":[{"id":"s1","points":[[0,0],[10,10]],"willContinue":true}]},{"strokes":[{"continuesFrom":"s1","points":[[10,10],[20,20]]}]}]}`))
+	if err != nil {
+		t.Fatalf("unexpected valid segmented gesture failure: %v", err)
+	}
+	if g.Segments[0].Strokes[0].DurationMs != 300 || g.Segments[1].Strokes[0].DurationMs != 300 {
+		t.Fatalf("expected default durationMs=300 on gesture strokes, got %+v", g.Segments)
+	}
+	if _, err := ParseGesture(json.RawMessage(`{"segments":[{"strokes":[{"id":"s1","points":[[0,0],[10,10]],"willContinue":true}]},{"strokes":[{"points":[[10,10],[20,20]]}]}]}`)); !errors.Is(err, CauseInvalidPayload) {
+		t.Fatalf("expected uncontinued named stroke error, got %v", err)
+	}
+
+	if _, err := ParseCombo(json.RawMessage(`{"steps":[{"type":"tap","x":10,"y":20},{"type":"wait"}]}`)); !errors.Is(err, CauseInvalidPayload) {
+		t.Fatalf("expected upfront combo step wait missing durationMs error, got %v", err)
+	}
+	if _, err := ParseCombo(json.RawMessage(`{"x":10,"y":20,"count":50,"durationMs":1000,"intervalMs":500}`)); !errors.Is(err, CauseInvalidPayload) {
+		t.Fatalf("expected combo burst duration overflow error, got %v", err)
 	}
 }

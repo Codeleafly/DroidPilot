@@ -3,6 +3,8 @@ package files
 import (
 	"bytes"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -31,5 +33,22 @@ func TestStorageBridgeRoundTripAndTraversalBlock(t *testing.T) {
 
 	if _, err := b.Read("../../etc/passwd"); !errors.Is(err, ErrStoragePermission) {
 		t.Fatalf("expected traversal error, got %v", err)
+	}
+
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("nope"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(root, "escape.txt")); err == nil {
+		if _, err := b.Write("escape.txt", []byte("pwnd")); !errors.Is(err, ErrStoragePermission) {
+			t.Fatalf("expected symlink escape write block, got %v", err)
+		}
+	}
+	danglingTarget := filepath.Join(outsideDir, "newfile.txt")
+	if err := os.Symlink(danglingTarget, filepath.Join(root, "dangling.txt")); err == nil {
+		if _, err := b.Write("dangling.txt", []byte("pwnd")); !errors.Is(err, ErrStoragePermission) {
+			t.Fatalf("expected dangling symlink write block, got %v", err)
+		}
 	}
 }

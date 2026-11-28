@@ -123,6 +123,11 @@ class CommandValidatorTest {
         }
 
         assertEquals("LOCK_SCREEN", CommandValidator.parseKey(obj("""{"key":"lock_screen"}""")))
+        assertEquals(1, CommandValidator.parseKeyRepeat(obj("""{"key":"BACK"}""")))
+        assertEquals(4, CommandValidator.parseKeyRepeat(obj("""{"key":"BACK","repeat":4}""")))
+        assertThrows(IllegalArgumentException::class.java) {
+            CommandValidator.parseKeyRepeat(obj("""{"key":"BACK","repeat":99}"""))
+        }
         assertThrows(IllegalArgumentException::class.java) {
             CommandValidator.parseKey(obj("""{"key":"NOT_A_KEY"}"""))
         }

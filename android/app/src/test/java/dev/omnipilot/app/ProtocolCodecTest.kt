@@ -1,11 +1,16 @@
 package dev.omnipilot.app
 
+import dev.omnipilot.app.protocol.AuthResponseMsg
 import dev.omnipilot.app.protocol.BinaryFrameCodec
 import dev.omnipilot.app.protocol.BinaryFrameMetadata
 import dev.omnipilot.app.protocol.ComboStepSpec
+import dev.omnipilot.app.protocol.DeviceStatusMsg
 import dev.omnipilot.app.protocol.GestureSegmentSpec
+import dev.omnipilot.app.protocol.PermissionsState
 import dev.omnipilot.app.protocol.ProtocolJson
+import dev.omnipilot.app.protocol.ScreenInfo
 import dev.omnipilot.app.protocol.WsEnvelope
+import kotlinx.serialization.encodeToString
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -59,5 +64,40 @@ class ProtocolCodecTest {
         assertEquals(3, steps.size)
         assertEquals(1, steps[0].buttons?.size)
         assertEquals("DPAD_CENTER", steps[2].key)
+    }
+
+    @Test
+    fun outboundMessages_encodePlatformAndroidDefault() {
+        val authJson = ProtocolJson.json.encodeToString(
+            AuthResponseMsg(
+                deviceId = "dev-1",
+                deviceName = "Pixel",
+                sdkInt = 34,
+                appVersion = "1.0.0",
+                hmac = "abc",
+            ),
+        )
+        assertTrue(authJson.contains(""""platform":"android""""))
+
+        val statusJson = ProtocolJson.json.encodeToString(
+            DeviceStatusMsg(
+                paused = false,
+                permissions = PermissionsState(
+                    accessibility = true,
+                    mediaProjection = false,
+                    storage = false,
+                    audioRecord = false,
+                    notification = true,
+                ),
+                screen = ScreenInfo(1080, 2400, 420, 0),
+                activePackage = null,
+                batteryLevel = 80,
+                sdkInt = 34,
+                deviceName = "Pixel",
+                appVersion = "1.0.0",
+                flavor = "github",
+            ),
+        )
+        assertTrue(statusJson.contains(""""platform":"android""""))
     }
 }

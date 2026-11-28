@@ -8,9 +8,10 @@ import (
 )
 
 const (
-	MaxDurationMs     = 60_000
-	MaxComboSteps     = 50
-	MaxGestureStrokes = 10
+	MaxDurationMs      = 60_000
+	MaxComboSteps      = 50
+	MaxGestureStrokes  = 10
+	MaxGestureSegments = 20
 )
 
 var modifierKeys = map[string]bool{
@@ -86,6 +87,13 @@ func buildAllowedKeys() map[string]bool {
 	return m
 }
 
+func invalidPayload(format string, args ...any) error {
+	allArgs := make([]any, 0, len(args)+1)
+	allArgs = append(allArgs, CauseInvalidPayload)
+	allArgs = append(allArgs, args...)
+	return fmt.Errorf("%w: "+format, allArgs...)
+}
+
 func IsModifierKey(tok string) bool {
 	return modifierKeys[tok]
 }
@@ -93,11 +101,11 @@ func IsModifierKey(tok string) bool {
 func ParseKeyCombo(raw string) ([]string, string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return nil, "", fmt.Errorf("key must be a non-empty string")
+		return nil, "", invalidPayload("key must be a non-empty string")
 	}
 	parts := strings.Split(trimmed, "+")
 	if len(parts) > 5 {
-		return nil, "", fmt.Errorf("key combination supports at most 5 keys")
+		return nil, "", invalidPayload("key combination supports at most 5 keys")
 	}
 
 	seenMods := make(map[string]bool)
@@ -107,14 +115,14 @@ func ParseKeyCombo(raw string) ([]string, string, error) {
 	for _, part := range parts {
 		p := strings.TrimSpace(part)
 		if p == "" {
-			return nil, "", fmt.Errorf("invalid key syntax %q", raw)
+			return nil, "", invalidPayload("invalid key syntax %q", raw)
 		}
 		upper := strings.ToUpper(p)
 		if alias, ok := keyAliases[upper]; ok {
 			upper = alias
 		}
 		if !allowedKeys[upper] {
-			return nil, "", fmt.Errorf("unknown key token %q in %q", p, raw)
+			return nil, "", invalidPayload("unknown key token %q in %q", p, raw)
 		}
 		if modifierKeys[upper] {
 			if !seenMods[upper] {
@@ -127,7 +135,7 @@ func ParseKeyCombo(raw string) ([]string, string, error) {
 	}
 
 	if len(primary) > 1 {
-		return nil, "", fmt.Errorf("invalid key combo %q: at most one non-modifier key allowed", raw)
+		return nil, "", invalidPayload("invalid key combo %q: at most one non-modifier key allowed", raw)
 	}
 	ordered := append(mods, primary...)
 	return ordered, strings.Join(ordered, "+"), nil
@@ -293,14 +301,15 @@ type ComboStep struct {
 }
 
 type ComboParams struct {
-	Steps      []ComboStep `json:"steps,omitempty"`
-	X          *int        `json:"x,omitempty"`
-	Y          *int        `json:"y,omitempty"`
-	Count      *int        `json:"count,omitempty"`
-	IntervalMs *int        `json:"intervalMs,omitempty"`
-	DurationMs *int        `json:"durationMs,omitempty"`
-	Jitter     *int        `json:"jitter,omitempty"`
-	Human      bool        `json:"human"`
+	Steps      []ComboStep       `json:"steps,omitempty"`
+	RawSteps   []json.RawMessage `json:"-"`
+	X          *int              `json:"x,omitempty"`
+	Y          *int              `json:"y,omitempty"`
+	Count      *int              `json:"count,omitempty"`
+	IntervalMs *int              `json:"intervalMs,omitempty"`
+	DurationMs *int              `json:"durationMs,omitempty"`
+	Jitter     *int              `json:"jitter,omitempty"`
+	Human      bool              `json:"human"`
 }
 
 type TypeParams struct {
@@ -368,36 +377,54 @@ func decodeRaw(raw json.RawMessage, dst any) error {
 	if len(raw) == 0 || string(raw) == "null" {
 		raw = []byte("{}")
 	}
-	return json.Unmarshal(raw, dst)
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return fmt.Errorf("%w: %w", CauseInvalidPayload, err)
+	}
+	return nil
+}
+
+func hasJSONKey(m map[string]json.RawMessage, key string) bool {
+	val, ok := m[key]
+	if !ok {
+		return false
+	}
+	trimmed := strings.TrimSpace(string(val))
+	return trimmed != "" && trimmed != "null"
+}
+
+func requireKeys(raw json.RawMessage, keys ...string) (map[string]json.RawMessage, error) {
+	var m map[string]json.RawMessage
+	if err := decodeRaw(raw, &m); err != nil {
+		return nil, err
+	}
+	for _, k := range keys {
+		if !hasJSONKey(m, k) {
+			return nil, invalidPayload("missing required parameter %s", k)
+		}
+	}
+	return m, nil
 }
 
 func checkCoord(v int, name string) error {
 	if v < 0 || v > 100_000 {
-		return fmt.Errorf("%s (%d) must be in [0, 100000]", name, v)
+		return invalidPayload("%s (%d) must be in [0, 100000]", name, v)
 	}
 	return nil
 }
 
 func checkPoint(pt [2]float64, name string) error {
 	if math.IsNaN(pt[0]) || math.IsInf(pt[0], 0) || math.IsNaN(pt[1]) || math.IsInf(pt[1], 0) {
-		return fmt.Errorf("%s contains non-finite coordinate", name)
+		return invalidPayload("%s contains non-finite coordinate", name)
 	}
 	if pt[0] < 0 || pt[0] > 100_000 || pt[1] < 0 || pt[1] > 100_000 {
-		return fmt.Errorf("%s point out of [0, 100000]", name)
+		return invalidPayload("%s point out of [0, 100000]", name)
 	}
 	return nil
 }
 
 func ParseTap(raw json.RawMessage, isLongPress bool) (TapParams, error) {
-	var m map[string]json.RawMessage
-	if err := decodeRaw(raw, &m); err != nil {
+	if _, err := requireKeys(raw, "x", "y"); err != nil {
 		return TapParams{}, err
-	}
-	if _, ok := m["x"]; !ok {
-		return TapParams{}, fmt.Errorf("missing required parameter x")
-	}
-	if _, ok := m["y"]; !ok {
-		return TapParams{}, fmt.Errorf("missing required parameter y")
 	}
 	p := TapParams{DurationMs: 50}
 	if isLongPress {
@@ -413,24 +440,17 @@ func ParseTap(raw json.RawMessage, isLongPress bool) (TapParams, error) {
 		return TapParams{}, err
 	}
 	if p.DurationMs < 1 || p.DurationMs > MaxDurationMs {
-		return TapParams{}, fmt.Errorf("durationMs must be in 1..%d", MaxDurationMs)
+		return TapParams{}, invalidPayload("durationMs must be in 1..%d", MaxDurationMs)
 	}
 	if p.Jitter < 0 || p.Jitter > 200 {
-		return TapParams{}, fmt.Errorf("jitter must be in 0..200")
+		return TapParams{}, invalidPayload("jitter must be in 0..200")
 	}
 	return p, nil
 }
 
 func ParseClick(raw json.RawMessage) (ClickParams, error) {
-	var m map[string]json.RawMessage
-	if err := decodeRaw(raw, &m); err != nil {
+	if _, err := requireKeys(raw, "x", "y"); err != nil {
 		return ClickParams{}, err
-	}
-	if _, ok := m["x"]; !ok {
-		return ClickParams{}, fmt.Errorf("missing required parameter x")
-	}
-	if _, ok := m["y"]; !ok {
-		return ClickParams{}, fmt.Errorf("missing required parameter y")
 	}
 	p := ClickParams{Button: "left", Clicks: 1, DurationMs: 50}
 	if err := decodeRaw(raw, &p); err != nil {
@@ -445,31 +465,38 @@ func ParseClick(raw json.RawMessage) (ClickParams, error) {
 	switch p.Button {
 	case "left", "right", "middle":
 	default:
-		return ClickParams{}, fmt.Errorf("invalid button %q", p.Button)
+		return ClickParams{}, invalidPayload("invalid button %q", p.Button)
 	}
 	if p.Clicks < 1 || p.Clicks > 5 {
-		return ClickParams{}, fmt.Errorf("clicks must be in 1..5")
+		return ClickParams{}, invalidPayload("clicks must be in 1..5")
 	}
 	if p.DurationMs < 1 || p.DurationMs > MaxDurationMs {
-		return ClickParams{}, fmt.Errorf("durationMs must be in 1..%d", MaxDurationMs)
+		return ClickParams{}, invalidPayload("durationMs must be in 1..%d", MaxDurationMs)
 	}
 	if p.Jitter < 0 || p.Jitter > 200 {
-		return ClickParams{}, fmt.Errorf("jitter must be in 0..200")
+		return ClickParams{}, invalidPayload("jitter must be in 0..200")
 	}
 	return p, nil
 }
 
 func ParseMove(raw json.RawMessage) (MoveParams, error) {
+	var m map[string]json.RawMessage
+	if err := decodeRaw(raw, &m); err != nil {
+		return MoveParams{}, err
+	}
 	p := MoveParams{DurationMs: 250}
 	if err := decodeRaw(raw, &p); err != nil {
 		return MoveParams{}, err
 	}
-	hasXY := p.X != nil && p.Y != nil
-	hasWay := len(p.Waypoints) > 0
+	hasXY := p.X != nil || p.Y != nil
+	hasWay := hasJSONKey(m, "waypoints") || len(p.Waypoints) > 0
 	if hasXY == hasWay {
-		return MoveParams{}, fmt.Errorf("move requires either (x, y) or waypoints")
+		return MoveParams{}, invalidPayload("move requires either (x, y) or waypoints")
 	}
 	if hasXY {
+		if p.X == nil || p.Y == nil {
+			return MoveParams{}, invalidPayload("move requires both x and y")
+		}
 		if err := checkCoord(*p.X, "x"); err != nil {
 			return MoveParams{}, err
 		}
@@ -477,8 +504,8 @@ func ParseMove(raw json.RawMessage) (MoveParams, error) {
 			return MoveParams{}, err
 		}
 	} else {
-		if len(p.Waypoints) > 100 {
-			return MoveParams{}, fmt.Errorf("waypoints max 100")
+		if len(p.Waypoints) < 1 || len(p.Waypoints) > 100 {
+			return MoveParams{}, invalidPayload("waypoints must have 1..100 points")
 		}
 		for i, pt := range p.Waypoints {
 			if err := checkPoint(pt, fmt.Sprintf("waypoints[%d]", i)); err != nil {
@@ -487,13 +514,13 @@ func ParseMove(raw json.RawMessage) (MoveParams, error) {
 		}
 	}
 	if p.DurationMs < 0 || p.DurationMs > MaxDurationMs {
-		return MoveParams{}, fmt.Errorf("durationMs out of range")
+		return MoveParams{}, invalidPayload("durationMs out of range")
 	}
 	if p.Curve != nil && (*p.Curve < -2000 || *p.Curve > 2000) {
-		return MoveParams{}, fmt.Errorf("curve must be in -2000..2000")
+		return MoveParams{}, invalidPayload("curve must be in -2000..2000")
 	}
 	if p.Jitter < 0 || p.Jitter > 200 {
-		return MoveParams{}, fmt.Errorf("jitter must be in 0..200")
+		return MoveParams{}, invalidPayload("jitter must be in 0..200")
 	}
 	return p, nil
 }
@@ -504,7 +531,7 @@ func ParseScroll(raw json.RawMessage) (ScrollParams, error) {
 		return ScrollParams{}, err
 	}
 	if (p.X == nil) != (p.Y == nil) {
-		return ScrollParams{}, fmt.Errorf("scroll requires both x and y when positioning")
+		return ScrollParams{}, invalidPayload("scroll requires both x and y when positioning")
 	}
 	if p.X != nil {
 		if err := checkCoord(*p.X, "x"); err != nil {
@@ -515,39 +542,33 @@ func ParseScroll(raw json.RawMessage) (ScrollParams, error) {
 		}
 	}
 	if p.Direction == "" && p.Dx == nil && p.Dy == nil {
-		return ScrollParams{}, fmt.Errorf("scroll requires direction or dx/dy")
+		return ScrollParams{}, invalidPayload("scroll requires direction or dx/dy")
 	}
 	if p.Direction != "" {
 		switch p.Direction {
 		case "up", "down", "left", "right":
 		default:
-			return ScrollParams{}, fmt.Errorf("invalid scroll direction %q", p.Direction)
+			return ScrollParams{}, invalidPayload("invalid scroll direction %q", p.Direction)
 		}
 		if p.Amount < 1 || p.Amount > 100 {
-			return ScrollParams{}, fmt.Errorf("amount must be in 1..100")
+			return ScrollParams{}, invalidPayload("amount must be in 1..100")
 		}
 	}
 	if p.Dx != nil && (*p.Dx < -100 || *p.Dx > 100) {
-		return ScrollParams{}, fmt.Errorf("dx must be in -100..100")
+		return ScrollParams{}, invalidPayload("dx must be in -100..100")
 	}
 	if p.Dy != nil && (*p.Dy < -100 || *p.Dy > 100) {
-		return ScrollParams{}, fmt.Errorf("dy must be in -100..100")
+		return ScrollParams{}, invalidPayload("dy must be in -100..100")
 	}
 	if p.DurationMs < 0 || p.DurationMs > MaxDurationMs {
-		return ScrollParams{}, fmt.Errorf("durationMs out of range")
+		return ScrollParams{}, invalidPayload("durationMs out of range")
 	}
 	return p, nil
 }
 
 func ParseSwipe(raw json.RawMessage) (SwipeParams, error) {
-	var m map[string]json.RawMessage
-	if err := decodeRaw(raw, &m); err != nil {
+	if _, err := requireKeys(raw, "x1", "y1", "x2", "y2"); err != nil {
 		return SwipeParams{}, err
-	}
-	for _, k := range []string{"x1", "y1", "x2", "y2"} {
-		if _, ok := m[k]; !ok {
-			return SwipeParams{}, fmt.Errorf("missing required %s", k)
-		}
 	}
 	p := SwipeParams{DurationMs: 300}
 	if err := decodeRaw(raw, &p); err != nil {
@@ -562,18 +583,21 @@ func ParseSwipe(raw json.RawMessage) (SwipeParams, error) {
 		}
 	}
 	if p.DurationMs < 1 || p.DurationMs > MaxDurationMs {
-		return SwipeParams{}, fmt.Errorf("durationMs out of range")
+		return SwipeParams{}, invalidPayload("durationMs out of range")
 	}
 	if p.Curve != nil && (*p.Curve < -2000 || *p.Curve > 2000) {
-		return SwipeParams{}, fmt.Errorf("curve out of range")
+		return SwipeParams{}, invalidPayload("curve out of range")
 	}
 	if p.Jitter < 0 || p.Jitter > 200 {
-		return SwipeParams{}, fmt.Errorf("jitter out of range")
+		return SwipeParams{}, invalidPayload("jitter out of range")
 	}
 	return p, nil
 }
 
 func ParsePinch(raw json.RawMessage) (PinchParams, error) {
+	if _, err := requireKeys(raw, "x", "y", "scale"); err != nil {
+		return PinchParams{}, err
+	}
 	p := PinchParams{Spread: 250, DurationMs: 350}
 	if err := decodeRaw(raw, &p); err != nil {
 		return PinchParams{}, err
@@ -584,14 +608,14 @@ func ParsePinch(raw json.RawMessage) (PinchParams, error) {
 	if err := checkCoord(p.Y, "y"); err != nil {
 		return PinchParams{}, err
 	}
-	if math.IsNaN(p.Scale) || p.Scale < 0.05 || p.Scale > 20.0 {
-		return PinchParams{}, fmt.Errorf("scale must be in 0.05..20")
+	if math.IsNaN(p.Scale) || math.IsInf(p.Scale, 0) || p.Scale < 0.05 || p.Scale > 20.0 {
+		return PinchParams{}, invalidPayload("scale must be in 0.05..20")
 	}
 	if p.Spread < 10 || p.Spread > 10_000 {
-		return PinchParams{}, fmt.Errorf("spread out of range")
+		return PinchParams{}, invalidPayload("spread out of range")
 	}
 	if p.DurationMs < 10 || p.DurationMs > MaxDurationMs {
-		return PinchParams{}, fmt.Errorf("durationMs out of range")
+		return PinchParams{}, invalidPayload("durationMs out of range")
 	}
 	return p, nil
 }
@@ -602,7 +626,7 @@ func ParseMultiTap(raw json.RawMessage) (MultiTapParams, error) {
 		return MultiTapParams{}, err
 	}
 	if len(p.Points) < 2 || len(p.Points) > MaxGestureStrokes {
-		return MultiTapParams{}, fmt.Errorf("multi_tap requires 2..%d points", MaxGestureStrokes)
+		return MultiTapParams{}, invalidPayload("multi_tap requires 2..%d points", MaxGestureStrokes)
 	}
 	for i, pt := range p.Points {
 		if err := checkPoint(pt, fmt.Sprintf("points[%d]", i)); err != nil {
@@ -610,15 +634,24 @@ func ParseMultiTap(raw json.RawMessage) (MultiTapParams, error) {
 		}
 	}
 	if p.DurationMs < 1 || p.DurationMs > MaxDurationMs {
-		return MultiTapParams{}, fmt.Errorf("durationMs out of range")
+		return MultiTapParams{}, invalidPayload("durationMs out of range")
 	}
 	if p.StaggerMs < 0 || p.StaggerMs > 5000 {
-		return MultiTapParams{}, fmt.Errorf("staggerMs out of range")
+		return MultiTapParams{}, invalidPayload("staggerMs out of range")
+	}
+	if p.Jitter < 0 || p.Jitter > 200 {
+		return MultiTapParams{}, invalidPayload("jitter must be in 0..200")
+	}
+	if (len(p.Points)-1)*p.StaggerMs+p.DurationMs > MaxDurationMs {
+		return MultiTapParams{}, invalidPayload("multi_tap total span exceeds %dms", MaxDurationMs)
 	}
 	return p, nil
 }
 
 func ParseTwoFingerSwipe(raw json.RawMessage) (TwoFingerSwipeParams, error) {
+	if _, err := requireKeys(raw, "x1", "y1", "x2", "y2"); err != nil {
+		return TwoFingerSwipeParams{}, err
+	}
 	p := TwoFingerSwipeParams{Spacing: 140, DurationMs: 350}
 	if err := decodeRaw(raw, &p); err != nil {
 		return TwoFingerSwipeParams{}, err
@@ -632,15 +665,21 @@ func ParseTwoFingerSwipe(raw json.RawMessage) (TwoFingerSwipeParams, error) {
 		}
 	}
 	if p.Spacing < 10 || p.Spacing > 2000 {
-		return TwoFingerSwipeParams{}, fmt.Errorf("spacing must be in 10..2000")
+		return TwoFingerSwipeParams{}, invalidPayload("spacing must be in 10..2000")
 	}
 	if p.DurationMs < 1 || p.DurationMs > MaxDurationMs {
-		return TwoFingerSwipeParams{}, fmt.Errorf("durationMs out of range")
+		return TwoFingerSwipeParams{}, invalidPayload("durationMs out of range")
+	}
+	if p.Jitter < 0 || p.Jitter > 200 {
+		return TwoFingerSwipeParams{}, invalidPayload("jitter must be in 0..200")
 	}
 	return p, nil
 }
 
 func ParseRotate(raw json.RawMessage) (RotateParams, error) {
+	if _, err := requireKeys(raw, "x", "y", "angle"); err != nil {
+		return RotateParams{}, err
+	}
 	p := RotateParams{Radius: 200, DurationMs: 400}
 	if err := decodeRaw(raw, &p); err != nil {
 		return RotateParams{}, err
@@ -651,19 +690,26 @@ func ParseRotate(raw json.RawMessage) (RotateParams, error) {
 	if err := checkCoord(p.Y, "y"); err != nil {
 		return RotateParams{}, err
 	}
-	if math.IsNaN(p.Angle) || p.Angle == 0 || p.Angle < -720 || p.Angle > 720 {
-		return RotateParams{}, fmt.Errorf("angle must be non-zero in [-720, 720]")
+	if math.IsNaN(p.Angle) || math.IsInf(p.Angle, 0) || p.Angle == 0 || p.Angle < -720 || p.Angle > 720 {
+		return RotateParams{}, invalidPayload("angle must be non-zero in [-720, 720]")
+	}
+	if math.IsNaN(p.StartAngle) || math.IsInf(p.StartAngle, 0) || p.StartAngle < -3600 || p.StartAngle > 3600 {
+		return RotateParams{}, invalidPayload("startAngle must be in [-3600, 3600]")
 	}
 	if p.Radius < 10 || p.Radius > 5000 {
-		return RotateParams{}, fmt.Errorf("radius must be in 10..5000")
+		return RotateParams{}, invalidPayload("radius must be in 10..5000")
 	}
 	if p.DurationMs < 10 || p.DurationMs > MaxDurationMs {
-		return RotateParams{}, fmt.Errorf("durationMs out of range")
+		return RotateParams{}, invalidPayload("durationMs out of range")
 	}
 	return p, nil
 }
 
 func ParseJoystick(raw json.RawMessage) (JoystickParams, error) {
+	m, err := requireKeys(raw, "x", "y")
+	if err != nil {
+		return JoystickParams{}, err
+	}
 	p := JoystickParams{HoldMs: 500}
 	if err := decodeRaw(raw, &p); err != nil {
 		return JoystickParams{}, err
@@ -676,7 +722,7 @@ func ParseJoystick(raw json.RawMessage) (JoystickParams, error) {
 	}
 	hasPolar := p.Angle != nil || p.Distance != nil
 	hasDelta := p.Dx != nil || p.Dy != nil
-	hasWays := len(p.Waypoints) > 0
+	hasWays := hasJSONKey(m, "waypoints") || len(p.Waypoints) > 0
 	modes := 0
 	if hasPolar {
 		modes++
@@ -688,64 +734,386 @@ func ParseJoystick(raw json.RawMessage) (JoystickParams, error) {
 		modes++
 	}
 	if modes != 1 {
-		return JoystickParams{}, fmt.Errorf("joystick requires exactly one target mode")
+		return JoystickParams{}, invalidPayload("joystick requires exactly one target mode")
 	}
-	if hasPolar && (p.Angle == nil || p.Distance == nil || *p.Distance < 1 || *p.Distance > 5000) {
-		return JoystickParams{}, fmt.Errorf("invalid polar joystick parameters")
+	if hasPolar {
+		if p.Angle == nil || p.Distance == nil ||
+			math.IsNaN(*p.Angle) || math.IsInf(*p.Angle, 0) || *p.Angle < -3600 || *p.Angle > 3600 ||
+			*p.Distance < 1 || *p.Distance > 5000 {
+			return JoystickParams{}, invalidPayload("invalid polar joystick parameters")
+		}
 	}
-	if hasDelta && (p.Dx == nil || p.Dy == nil) {
-		return JoystickParams{}, fmt.Errorf("invalid delta joystick parameters")
+	if hasDelta {
+		if p.Dx == nil || p.Dy == nil || *p.Dx < -5000 || *p.Dx > 5000 || *p.Dy < -5000 || *p.Dy > 5000 {
+			return JoystickParams{}, invalidPayload("invalid delta joystick parameters")
+		}
 	}
-	if len(p.Buttons) > 9 {
-		return JoystickParams{}, fmt.Errorf("max 9 buttons supported")
+	if hasWays {
+		if len(p.Waypoints) < 1 || len(p.Waypoints) > 20 {
+			return JoystickParams{}, invalidPayload("joystick waypoints must have 1..20 points")
+		}
+		for i, pt := range p.Waypoints {
+			if err := checkPoint(pt, fmt.Sprintf("waypoints[%d]", i)); err != nil {
+				return JoystickParams{}, err
+			}
+		}
+	}
+	moveMs := 120
+	if hasWays && len(p.Waypoints)*80 > moveMs {
+		moveMs = len(p.Waypoints) * 80
+	}
+	if p.MoveMs != nil {
+		if *p.MoveMs < 1 || *p.MoveMs > 30_000 {
+			return JoystickParams{}, invalidPayload("moveMs must be in 1..30000")
+		}
+		moveMs = *p.MoveMs
+	}
+	if p.HoldMs < 0 || p.HoldMs > 55_000 {
+		return JoystickParams{}, invalidPayload("holdMs must be in 0..55000")
+	}
+	totalMs := moveMs + p.HoldMs
+	if totalMs > MaxDurationMs {
+		return JoystickParams{}, invalidPayload("joystick moveMs + holdMs exceeds %dms", MaxDurationMs)
+	}
+	if p.Jitter < 0 || p.Jitter > 200 {
+		return JoystickParams{}, invalidPayload("jitter must be in 0..200")
+	}
+
+	var rawHolder struct {
+		Buttons []json.RawMessage `json:"buttons"`
+	}
+	if err := decodeRaw(raw, &rawHolder); err != nil {
+		return JoystickParams{}, err
+	}
+	if len(rawHolder.Buttons) > 9 {
+		return JoystickParams{}, invalidPayload("max 9 buttons supported")
+	}
+	for i, rawBtn := range rawHolder.Buttons {
+		if _, err := requireKeys(rawBtn, "x", "y"); err != nil {
+			return JoystickParams{}, invalidPayload("buttons[%d]: %v", i, err)
+		}
+		btn := JoystickButton{DurationMs: 50}
+		if err := decodeRaw(rawBtn, &btn); err != nil {
+			return JoystickParams{}, err
+		}
+		if err := checkCoord(btn.X, fmt.Sprintf("buttons[%d].x", i)); err != nil {
+			return JoystickParams{}, err
+		}
+		if err := checkCoord(btn.Y, fmt.Sprintf("buttons[%d].y", i)); err != nil {
+			return JoystickParams{}, err
+		}
+		if btn.AtMs < 0 || btn.AtMs >= MaxDurationMs {
+			return JoystickParams{}, invalidPayload("buttons[%d].atMs out of range", i)
+		}
+		if btn.DurationMs < 1 || btn.DurationMs > 10_000 {
+			return JoystickParams{}, invalidPayload("buttons[%d].durationMs must be in 1..10000", i)
+		}
+		if btn.AtMs+btn.DurationMs > totalMs {
+			return JoystickParams{}, invalidPayload("buttons[%d] atMs + durationMs exceeds joystick duration (%dms)", i, totalMs)
+		}
+		p.Buttons[i] = btn
 	}
 	return p, nil
 }
 
+func validateGestureStroke(
+	rawStroke json.RawMessage,
+	label string,
+	allowContinuations bool,
+	prevContinuedIds map[string]bool,
+	usedContinuations map[string]bool,
+) (GestureStroke, int, error) {
+	var m map[string]json.RawMessage
+	if err := decodeRaw(rawStroke, &m); err != nil {
+		return GestureStroke{}, 0, err
+	}
+	s := GestureStroke{DurationMs: 300}
+	if err := decodeRaw(rawStroke, &s); err != nil {
+		return GestureStroke{}, 0, err
+	}
+	if len(s.Points) < 1 || len(s.Points) > 500 {
+		return GestureStroke{}, 0, invalidPayload("%s.points must have 1..500 points", label)
+	}
+	for i, pt := range s.Points {
+		if err := checkPoint(pt, fmt.Sprintf("%s.points[%d]", label, i)); err != nil {
+			return GestureStroke{}, 0, err
+		}
+	}
+	if s.StartMs < 0 || s.StartMs >= MaxDurationMs {
+		return GestureStroke{}, 0, invalidPayload("%s.startMs out of range", label)
+	}
+	if s.DurationMs < 1 || s.DurationMs > MaxDurationMs {
+		return GestureStroke{}, 0, invalidPayload("%s.durationMs must be in 1..%d", label, MaxDurationMs)
+	}
+	if s.StartMs+s.DurationMs > MaxDurationMs {
+		return GestureStroke{}, 0, invalidPayload("%s startMs + durationMs exceeds %dms", label, MaxDurationMs)
+	}
+	if _, hasID := m["id"]; hasID {
+		if strings.TrimSpace(s.ID) == "" || len(s.ID) > 64 || s.ID == "__anonymous__" {
+			return GestureStroke{}, 0, invalidPayload("%s.id must be a non-empty string (<= 64 chars)", label)
+		}
+	}
+	_, hasCont := m["continuesFrom"]
+	if hasCont {
+		if strings.TrimSpace(s.ContinuesFrom) == "" || len(s.ContinuesFrom) > 64 || s.ContinuesFrom == "__anonymous__" {
+			return GestureStroke{}, 0, invalidPayload("%s.continuesFrom must be a non-empty string", label)
+		}
+	}
+	if !allowContinuations {
+		if s.WillContinue || hasCont {
+			return GestureStroke{}, 0, invalidPayload("%s cannot use willContinue or continuesFrom outside segments", label)
+		}
+	} else if hasCont {
+		if !prevContinuedIds[s.ContinuesFrom] {
+			return GestureStroke{}, 0, invalidPayload("%s.continuesFrom (%q) does not match a previous willContinue stroke", label, s.ContinuesFrom)
+		}
+		if usedContinuations[s.ContinuesFrom] {
+			return GestureStroke{}, 0, invalidPayload("%s.continuesFrom (%q) cannot be continued multiple times", label, s.ContinuesFrom)
+		}
+		usedContinuations[s.ContinuesFrom] = true
+		if hasJSONKey(m, "startMs") && s.StartMs != 0 {
+			return GestureStroke{}, 0, invalidPayload("%s.startMs must be 0 when continuing a previous stroke", label)
+		}
+	}
+	return s, s.StartMs + s.DurationMs, nil
+}
+
 func ParseGesture(raw json.RawMessage) (GestureParams, error) {
+	var m map[string]json.RawMessage
+	if err := decodeRaw(raw, &m); err != nil {
+		return GestureParams{}, err
+	}
+	var rawHolder struct {
+		Strokes  []json.RawMessage `json:"strokes"`
+		Segments []struct {
+			Strokes []json.RawMessage `json:"strokes"`
+		} `json:"segments"`
+	}
+	if err := decodeRaw(raw, &rawHolder); err != nil {
+		return GestureParams{}, err
+	}
 	var p GestureParams
 	if err := decodeRaw(raw, &p); err != nil {
 		return GestureParams{}, err
 	}
-	hasStrokes := len(p.Strokes) > 0
-	hasSegs := len(p.Segments) > 0
+	hasStrokes := hasJSONKey(m, "strokes") || len(p.Strokes) > 0
+	hasSegs := hasJSONKey(m, "segments") || len(p.Segments) > 0
 	if hasStrokes == hasSegs {
-		return GestureParams{}, fmt.Errorf("gesture requires either strokes or segments")
+		return GestureParams{}, invalidPayload("gesture requires either strokes or segments")
+	}
+	if hasStrokes {
+		if len(rawHolder.Strokes) < 1 || len(rawHolder.Strokes) > MaxGestureStrokes {
+			return GestureParams{}, invalidPayload("strokes must have 1..%d items", MaxGestureStrokes)
+		}
+		for i, rawStroke := range rawHolder.Strokes {
+			s, _, err := validateGestureStroke(rawStroke, fmt.Sprintf("strokes[%d]", i), false, nil, nil)
+			if err != nil {
+				return GestureParams{}, err
+			}
+			p.Strokes[i] = s
+		}
+		return p, nil
+	}
+	if len(rawHolder.Segments) < 1 || len(rawHolder.Segments) > MaxGestureSegments {
+		return GestureParams{}, invalidPayload("segments must have 1..%d items", MaxGestureSegments)
+	}
+	prevContinuedIds := make(map[string]bool)
+	totalDurationMs := 0
+	for sIdx, seg := range rawHolder.Segments {
+		if len(seg.Strokes) < 1 || len(seg.Strokes) > MaxGestureStrokes {
+			return GestureParams{}, invalidPayload("segments[%d].strokes must have 1..%d items", sIdx, MaxGestureStrokes)
+		}
+		segIds := make(map[string]bool)
+		nextContinuedIds := make(map[string]bool)
+		usedContinuations := make(map[string]bool)
+		segMaxEnd := 0
+		isLast := sIdx == len(rawHolder.Segments)-1
+
+		for i, rawStroke := range seg.Strokes {
+			label := fmt.Sprintf("segments[%d].strokes[%d]", sIdx, i)
+			s, endMs, err := validateGestureStroke(rawStroke, label, true, prevContinuedIds, usedContinuations)
+			if err != nil {
+				return GestureParams{}, err
+			}
+			if endMs > segMaxEnd {
+				segMaxEnd = endMs
+			}
+			if sIdx > 0 && prevContinuedIds["__anonymous__"] && s.ContinuesFrom == "" && len(seg.Strokes) == 1 && s.StartMs == 0 {
+				usedContinuations["__anonymous__"] = true
+			}
+			if s.ID != "" {
+				if segIds[s.ID] {
+					return GestureParams{}, invalidPayload("segments[%d] has duplicate stroke id %q", sIdx, s.ID)
+				}
+				segIds[s.ID] = true
+			}
+			if s.WillContinue {
+				if isLast {
+					return GestureParams{}, invalidPayload("%s cannot set willContinue on the final segment", label)
+				}
+				if s.ID != "" {
+					nextContinuedIds[s.ID] = true
+				} else {
+					if nextContinuedIds["__anonymous__"] {
+						return GestureParams{}, invalidPayload("segments[%d] has multiple willContinue strokes; assign unique ids", sIdx)
+					}
+					nextContinuedIds["__anonymous__"] = true
+				}
+			}
+			p.Segments[sIdx].Strokes[i] = s
+		}
+		if sIdx > 0 && len(usedContinuations) != len(prevContinuedIds) {
+			return GestureParams{}, invalidPayload("segments[%d] must continue all willContinue strokes from previous segment", sIdx)
+		}
+		totalDurationMs += segMaxEnd
+		if totalDurationMs > MaxDurationMs {
+			return GestureParams{}, invalidPayload("gesture total duration exceeds %dms", MaxDurationMs)
+		}
+		prevContinuedIds = nextContinuedIds
 	}
 	return p, nil
 }
 
 func ParseCombo(raw json.RawMessage) (ComboParams, error) {
+	var m map[string]json.RawMessage
+	if err := decodeRaw(raw, &m); err != nil {
+		return ComboParams{}, err
+	}
+	var rawHolder struct {
+		Steps []json.RawMessage `json:"steps"`
+	}
+	if err := decodeRaw(raw, &rawHolder); err != nil {
+		return ComboParams{}, err
+	}
 	var p ComboParams
 	if err := decodeRaw(raw, &p); err != nil {
 		return ComboParams{}, err
 	}
-	hasSteps := len(p.Steps) > 0
+	hasSteps := hasJSONKey(m, "steps") || len(p.Steps) > 0
 	hasBurst := p.X != nil || p.Y != nil || p.Count != nil
 	if hasSteps == hasBurst {
-		return ComboParams{}, fmt.Errorf("combo requires either steps or burst (x, y, count)")
+		return ComboParams{}, invalidPayload("combo requires either steps or burst (x, y, count)")
 	}
-	if hasSteps && len(p.Steps) > MaxComboSteps {
-		return ComboParams{}, fmt.Errorf("combo max %d steps", MaxComboSteps)
+	if hasSteps {
+		if len(rawHolder.Steps) < 1 || len(rawHolder.Steps) > MaxComboSteps {
+			return ComboParams{}, invalidPayload("combo steps must have 1..%d items", MaxComboSteps)
+		}
+		totalDurationMs := 0
+		for i, rawStep := range rawHolder.Steps {
+			st := p.Steps[i]
+			switch st.Type {
+			case "tap":
+				tp, err := ParseTap(rawStep, false)
+				if err != nil {
+					return ComboParams{}, invalidPayload("steps[%d]: %v", i, err)
+				}
+				totalDurationMs += tp.DurationMs
+			case "click":
+				cp, err := ParseClick(rawStep)
+				if err != nil {
+					return ComboParams{}, invalidPayload("steps[%d]: %v", i, err)
+				}
+				totalDurationMs += cp.DurationMs
+			case "move":
+				mp, err := ParseMove(rawStep)
+				if err != nil {
+					return ComboParams{}, invalidPayload("steps[%d]: %v", i, err)
+				}
+				totalDurationMs += mp.DurationMs
+			case "scroll":
+				sp, err := ParseScroll(rawStep)
+				if err != nil {
+					return ComboParams{}, invalidPayload("steps[%d]: %v", i, err)
+				}
+				totalDurationMs += sp.DurationMs
+			case "swipe":
+				sw, err := ParseSwipe(rawStep)
+				if err != nil {
+					return ComboParams{}, invalidPayload("steps[%d]: %v", i, err)
+				}
+				totalDurationMs += sw.DurationMs
+			case "multi_tap":
+				mt, err := ParseMultiTap(rawStep)
+				if err != nil {
+					return ComboParams{}, invalidPayload("steps[%d]: %v", i, err)
+				}
+				totalDurationMs += (len(mt.Points)-1)*mt.StaggerMs + mt.DurationMs
+			case "joystick":
+				jp, err := ParseJoystick(rawStep)
+				if err != nil {
+					return ComboParams{}, invalidPayload("steps[%d]: %v", i, err)
+				}
+				p.Steps[i].Buttons = jp.Buttons
+				moveMs := 120
+				if len(jp.Waypoints) > 0 && len(jp.Waypoints)*80 > moveMs {
+					moveMs = len(jp.Waypoints) * 80
+				}
+				if jp.MoveMs != nil {
+					moveMs = *jp.MoveMs
+				}
+				totalDurationMs += moveMs + jp.HoldMs
+			case "key":
+				if _, err := ParseKey(rawStep); err != nil {
+					return ComboParams{}, invalidPayload("steps[%d]: %v", i, err)
+				}
+			case "wait":
+				if _, err := requireKeys(rawStep, "durationMs"); err != nil {
+					return ComboParams{}, invalidPayload("steps[%d]: %v", i, err)
+				}
+				if st.DurationMs == nil || *st.DurationMs < 1 || *st.DurationMs > 30_000 {
+					return ComboParams{}, invalidPayload("steps[%d].durationMs must be in 1..30000", i)
+				}
+				totalDurationMs += *st.DurationMs
+			default:
+				return ComboParams{}, invalidPayload("steps[%d].type %q is invalid", i, st.Type)
+			}
+			if totalDurationMs > MaxDurationMs {
+				return ComboParams{}, invalidPayload("combo total estimated duration exceeds %dms", MaxDurationMs)
+			}
+		}
+		p.RawSteps = append([]json.RawMessage(nil), rawHolder.Steps...)
+		return p, nil
 	}
-	if hasBurst {
-		if p.X == nil || p.Y == nil || p.Count == nil {
-			return ComboParams{}, fmt.Errorf("combo burst requires x, y, count")
+	if p.X == nil || p.Y == nil || p.Count == nil {
+		return ComboParams{}, invalidPayload("combo burst requires x, y, count")
+	}
+	if err := checkCoord(*p.X, "x"); err != nil {
+		return ComboParams{}, err
+	}
+	if err := checkCoord(*p.Y, "y"); err != nil {
+		return ComboParams{}, err
+	}
+	if *p.Count < 1 || *p.Count > MaxComboSteps {
+		return ComboParams{}, invalidPayload("combo count must be in 1..%d", MaxComboSteps)
+	}
+	intervalMs := 40
+	if p.IntervalMs != nil {
+		if *p.IntervalMs < 0 || *p.IntervalMs > 10_000 {
+			return ComboParams{}, invalidPayload("intervalMs must be in 0..10000")
 		}
-		if *p.Count < 1 || *p.Count > MaxComboSteps {
-			return ComboParams{}, fmt.Errorf("combo count must be in 1..%d", MaxComboSteps)
+		intervalMs = *p.IntervalMs
+	}
+	durMs := 30
+	if p.DurationMs != nil {
+		if *p.DurationMs < 1 || *p.DurationMs > 5_000 {
+			return ComboParams{}, invalidPayload("durationMs must be in 1..5000")
 		}
+		durMs = *p.DurationMs
+	}
+	if p.Jitter != nil && (*p.Jitter < 0 || *p.Jitter > 200) {
+		return ComboParams{}, invalidPayload("jitter must be in 0..200")
+	}
+	totalBurstMs := *p.Count*durMs + (*p.Count-1)*intervalMs
+	if totalBurstMs > MaxDurationMs {
+		return ComboParams{}, invalidPayload("combo burst total duration (%dms) exceeds %dms", totalBurstMs, MaxDurationMs)
 	}
 	return p, nil
 }
 
 func ParseType(raw json.RawMessage) (TypeParams, error) {
-	var m map[string]json.RawMessage
-	if err := decodeRaw(raw, &m); err != nil {
+	m, err := requireKeys(raw, "text")
+	if err != nil {
 		return TypeParams{}, err
-	}
-	if _, ok := m["text"]; !ok {
-		return TypeParams{}, fmt.Errorf("missing required parameter text")
 	}
 	p := TypeParams{Mode: "auto"}
 	if err := decodeRaw(raw, &p); err != nil {
@@ -754,13 +1122,13 @@ func ParseType(raw json.RawMessage) (TypeParams, error) {
 	switch p.Mode {
 	case "auto", "paste", "step":
 	default:
-		return TypeParams{}, fmt.Errorf("invalid type mode %q", p.Mode)
+		return TypeParams{}, invalidPayload("invalid type mode %q", p.Mode)
 	}
-	if p.Mode == "step" && m["delayMs"] == nil {
+	if p.Mode == "step" && !hasJSONKey(m, "delayMs") {
 		p.DelayMs = 35
 	}
 	if p.DelayMs < 0 || p.DelayMs > 2000 {
-		return TypeParams{}, fmt.Errorf("delayMs must be in 0..2000")
+		return TypeParams{}, invalidPayload("delayMs must be in 0..2000")
 	}
 	return p, nil
 }
@@ -779,10 +1147,10 @@ func ParseKey(raw json.RawMessage) (KeyParams, error) {
 	switch p.Action {
 	case "press", "down", "up":
 	default:
-		return KeyParams{}, fmt.Errorf("invalid key action %q", p.Action)
+		return KeyParams{}, invalidPayload("invalid key action %q", p.Action)
 	}
 	if p.Repeat < 1 || p.Repeat > 50 {
-		return KeyParams{}, fmt.Errorf("repeat must be in 1..50")
+		return KeyParams{}, invalidPayload("repeat must be in 1..50")
 	}
 	return p, nil
 }
@@ -793,7 +1161,7 @@ func ParseLaunch(raw json.RawMessage) (LaunchParams, error) {
 		return LaunchParams{}, err
 	}
 	if strings.TrimSpace(p.App) == "" && strings.TrimSpace(p.PackageName) == "" && strings.TrimSpace(p.Component) == "" {
-		return LaunchParams{}, fmt.Errorf("launch requires app, packageName, or component")
+		return LaunchParams{}, invalidPayload("launch requires app, packageName, or component")
 	}
 	return p, nil
 }
@@ -807,7 +1175,7 @@ func ParseOpenURL(raw json.RawMessage) (string, error) {
 	}
 	trimmed := strings.TrimSpace(p.URL)
 	if trimmed == "" || !strings.Contains(trimmed, "://") {
-		return "", fmt.Errorf("invalid URL %q", p.URL)
+		return "", invalidPayload("invalid URL %q", p.URL)
 	}
 	return trimmed, nil
 }
@@ -822,10 +1190,10 @@ func ParseClipboard(raw json.RawMessage) (ClipboardParams, error) {
 		return ClipboardParams{}, err
 	}
 	if p.Action != "get" && p.Action != "set" {
-		return ClipboardParams{}, fmt.Errorf("clipboard action must be get or set")
+		return ClipboardParams{}, invalidPayload("clipboard action must be get or set")
 	}
-	if p.Action == "set" && m["text"] == nil {
-		return ClipboardParams{}, fmt.Errorf("clipboard set requires text")
+	if p.Action == "set" && !hasJSONKey(m, "text") {
+		return ClipboardParams{}, invalidPayload("clipboard set requires text")
 	}
 	return p, nil
 }
@@ -836,10 +1204,10 @@ func ParseWindows(raw json.RawMessage) (WindowsParams, error) {
 		return WindowsParams{}, err
 	}
 	if p.Action != "list" && p.Action != "focus" {
-		return WindowsParams{}, fmt.Errorf("windows action must be list or focus")
+		return WindowsParams{}, invalidPayload("windows action must be list or focus")
 	}
 	if p.Action == "focus" && strings.TrimSpace(p.ID) == "" && strings.TrimSpace(p.Title) == "" && p.PID <= 0 {
-		return WindowsParams{}, fmt.Errorf("windows focus requires id, title, or pid")
+		return WindowsParams{}, invalidPayload("windows focus requires id, title, or pid")
 	}
 	return p, nil
 }
@@ -850,10 +1218,10 @@ func ParseShell(raw json.RawMessage) (ShellParams, error) {
 		return ShellParams{}, err
 	}
 	if strings.TrimSpace(p.Command) == "" {
-		return ShellParams{}, fmt.Errorf("shell requires non-empty command")
+		return ShellParams{}, invalidPayload("shell requires non-empty command")
 	}
 	if p.TimeoutMs < 100 || p.TimeoutMs > 300_000 {
-		return ShellParams{}, fmt.Errorf("shell timeoutMs must be in 100..300000")
+		return ShellParams{}, invalidPayload("shell timeoutMs must be in 100..300000")
 	}
 	return p, nil
 }
@@ -866,7 +1234,7 @@ func ParseScreenshot(raw json.RawMessage) (ScreenshotParams, error) {
 	switch p.Method {
 	case "auto", "accessibility", "projection", "desktop":
 	default:
-		return ScreenshotParams{}, fmt.Errorf("invalid screenshot method %q", p.Method)
+		return ScreenshotParams{}, invalidPayload("invalid screenshot method %q", p.Method)
 	}
 	return p, nil
 }
@@ -885,10 +1253,10 @@ func ParseAudio(raw json.RawMessage) (AudioParams, error) {
 		return AudioParams{}, err
 	}
 	if p.DurationSec < 1 || p.DurationSec > 60 {
-		return AudioParams{}, fmt.Errorf("durationSec must be in 1..60")
+		return AudioParams{}, invalidPayload("durationSec must be in 1..60")
 	}
 	if p.Source != "internal" && p.Source != "mic" {
-		return AudioParams{}, fmt.Errorf("invalid audio source %q", p.Source)
+		return AudioParams{}, invalidPayload("invalid audio source %q", p.Source)
 	}
 	return p, nil
 }
@@ -899,10 +1267,10 @@ func ParseFiles(raw json.RawMessage, allowEmptyPath bool) (FilesParams, error) {
 		return FilesParams{}, err
 	}
 	if strings.ContainsRune(p.Path, '\x00') {
-		return FilesParams{}, fmt.Errorf("invalid NUL byte in path")
+		return FilesParams{}, invalidPayload("invalid NUL byte in path")
 	}
 	if !allowEmptyPath && strings.TrimSpace(p.Path) == "" {
-		return FilesParams{}, fmt.Errorf("path must not be empty")
+		return FilesParams{}, invalidPayload("path must not be empty")
 	}
 	return p, nil
 }

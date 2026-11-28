@@ -864,10 +864,12 @@ func parseSwayTree(raw []byte, includeAll bool) ([]protocol.UiElementDto, []prot
 
 	var walk func(n swayTreeNode)
 	walk = func(n swayTreeNode) {
-		if n.Focused && n.Name != "" && (n.Type == "con" || n.Type == "floating_con") {
+		isLeafCon := (n.Type == "con" || n.Type == "floating_con") && len(n.Nodes) == 0 && len(n.Float) == 0 && n.Rect.Width > 0 && n.Rect.Height > 0
+		if isLeafCon && n.Focused && n.Name != "" {
+			active = n.Name
+		} else if active == "" && n.Focused && n.Name != "" && (n.Type == "con" || n.Type == "floating_con") {
 			active = n.Name
 		}
-		isLeafCon := (n.Type == "con" || n.Type == "floating_con") && len(n.Nodes) == 0 && len(n.Float) == 0 && n.Rect.Width > 0 && n.Rect.Height > 0
 		if isLeafCon {
 			b := protocol.BoundsDto{Left: n.Rect.X, Top: n.Rect.Y, Right: n.Rect.X + n.Rect.Width, Bottom: n.Rect.Y + n.Rect.Height}
 			wins = append(wins, protocol.WindowInfoDto{
@@ -1229,8 +1231,8 @@ func (d *LinuxDriver) Scroll(ctx context.Context, p protocol.ScrollParams) error
 	}
 
 	if useY && !useX {
-		// ydotool v1.x: positive y scrolls up, negative scrolls down
-		cmd := exec.CommandContext(ctx, "ydotool", "mousemove", "-w", "--", "-x", strconv.Itoa(-dx), "-y", strconv.Itoa(-dy))
+		// ydotool v1.x: positive y scrolls up, positive x scrolls right
+		cmd := exec.CommandContext(ctx, "ydotool", ydotoolScrollArgs(dx, dy)...)
 		return cmd.Run()
 	}
 
@@ -1269,6 +1271,10 @@ func (d *LinuxDriver) Scroll(ctx context.Context, p protocol.ScrollParams) error
 	cmd := exec.CommandContext(ctx, "xdotool", "-")
 	cmd.Stdin = strings.NewReader(script.String())
 	return cmd.Run()
+}
+
+func ydotoolScrollArgs(dx, dy int) []string {
+	return []string{"mousemove", "-w", "-x", strconv.Itoa(dx), "-y", strconv.Itoa(-dy)}
 }
 
 func (d *LinuxDriver) Swipe(ctx context.Context, p protocol.SwipeParams) error {
@@ -1768,7 +1774,7 @@ func (d *LinuxDriver) ListWindows(ctx context.Context) ([]protocol.WindowInfoDto
 	if os.Getenv("DISPLAY") != "" && hasAnyTool("xdotool") {
 		out, err := exec.CommandContext(ctx, "xdotool", "search", "--onlyvisible", "--name", ".").Output()
 		if err == nil {
-			var wins []protocol.WindowInfoDto
+			wins := make([]protocol.WindowInfoDto, 0)
 			for _, idRaw := range strings.Fields(string(out)) {
 				id := normalizeWindowID(idRaw)
 				titleBytes, _ := exec.CommandContext(ctx, "xdotool", "getwindowname", idRaw).Output()
@@ -1824,7 +1830,7 @@ func (d *LinuxDriver) FocusWindow(ctx context.Context, p protocol.WindowsParams)
 	}
 	match, ok := matchWindow(wins, p)
 	if !ok {
-		return protocol.WindowInfoDto{}, errors.New("matching window not found")
+		return protocol.WindowInfoDto{}, fmt.Errorf("%w: matching window not found", protocol.CauseTargetNotFound)
 	}
 
 	sess := detectLinuxSession()

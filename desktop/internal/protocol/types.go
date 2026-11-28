@@ -1,8 +1,19 @@
 package protocol
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"errors"
+)
 
 const AppVersion = "1.0.0"
+
+var (
+	CauseUnknownCommand = errors.New("unknown command")
+	CauseInvalidPayload = errors.New("invalid payload")
+	CauseTargetNotFound = errors.New("target not found")
+	CauseUnsupported    = errors.New("unsupported operation")
+	CauseAudioBlocked   = errors.New("audio capture blocked or unavailable")
+)
 
 const (
 	ErrAuthFailed             = "ERR_AUTH_FAILED"

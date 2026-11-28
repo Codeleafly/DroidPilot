@@ -324,7 +324,9 @@ export class PilotWsServer extends EventEmitter {
             },
             slice,
           );
-          session.socket.write(encodeWsBinaryFrame(protoFrame));
+          if (!this.#writeSocket(session, encodeWsBinaryFrame(protoFrame))) {
+            throw new Error('Device socket closed or not writable.');
+          }
         }
       }
 
@@ -334,7 +336,9 @@ export class PilotWsServer extends EventEmitter {
         command,
         params,
       };
-      session.socket.write(encodeTextFrame(JSON.stringify(requestMsg)));
+      if (!this.#writeSocket(session, encodeTextFrame(JSON.stringify(requestMsg)))) {
+        throw new Error('Device socket closed or not writable.');
+      }
       this.onActivity?.();
     } catch (err) {
       const entry = this.pendingCommands.get(id);
@@ -637,6 +641,24 @@ export class PilotWsServer extends EventEmitter {
       return;
     }
 
+    if (entry.expectedTotalChunks !== undefined && entry.expectedTotalChunks !== totalChunks) {
+      clearTimeout(entry.timer);
+      this.pendingCommands.delete(metadata.id);
+      const mismatchErr = new ProtocolError(
+        ERROR_CODES.ERR_INVALID_PAYLOAD,
+        `Inconsistent binary chunk count (${totalChunks} vs ${entry.expectedTotalChunks}) for command ${entry.command}.`,
+      );
+      this.emit('protocol_error', mismatchErr);
+      entry.resolve({
+        ok: false,
+        error: {
+          code: mismatchErr.code,
+          message: mismatchErr.message,
+        },
+      });
+      return;
+    }
+    entry.expectedTotalChunks = totalChunks;
     entry.chunks.set(chunkIndex, payload);
     entry.binaryMeta = metadata;
     this.#tryCompletePending(metadata.id);

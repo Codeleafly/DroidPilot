@@ -307,7 +307,9 @@ int omni_darwin_focus_window_ax(int pid, const char *title_substr) {
     if (!app) {
         return 0;
     }
-    AXError err = AXUIElementSetAttributeValue(app, kAXFrontmostAttribute, kCFBooleanTrue);
+    int has_title_filter = (title_substr && title_substr[0]);
+    int found_matching_win = 0;
+    AXError err = kAXErrorFailure;
 
     CFArrayRef windows = NULL;
     if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, (CFTypeRef *)&windows) == kAXErrorSuccess && windows) {
@@ -317,7 +319,7 @@ int omni_darwin_focus_window_ax(int pid, const char *title_substr) {
                 AXUIElementRef win = (AXUIElementRef)CFArrayGetValueAtIndex(windows, i);
                 if (!win) continue;
                 int match = 1;
-                if (title_substr && title_substr[0]) {
+                if (has_title_filter) {
                     CFTypeRef titleRef = NULL;
                     char *t = NULL;
                     if (AXUIElementCopyAttributeValue(win, kAXTitleAttribute, &titleRef) == kAXErrorSuccess && titleRef) {
@@ -331,12 +333,19 @@ int omni_darwin_focus_window_ax(int pid, const char *title_substr) {
                     AXUIElementSetAttributeValue(win, kAXMinimizedAttribute, kCFBooleanFalse);
                     AXUIElementSetAttributeValue(win, kAXMainAttribute, kCFBooleanTrue);
                     AXUIElementPerformAction(win, kAXRaiseAction);
-                    err = kAXErrorSuccess;
+                    found_matching_win = 1;
                     break;
                 }
             }
         }
         CFRelease(windows);
+    }
+
+    if (!has_title_filter || found_matching_win) {
+        AXError frontErr = AXUIElementSetAttributeValue(app, kAXFrontmostAttribute, kCFBooleanTrue);
+        if (found_matching_win || frontErr == kAXErrorSuccess) {
+            err = kAXErrorSuccess;
+        }
     }
 
     CFRelease(app);

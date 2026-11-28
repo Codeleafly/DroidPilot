@@ -58,8 +58,11 @@ class FlavorStorageImpl : StorageBridge {
         if (!hasAccess(context)) {
             throw StoragePermissionException("All Files access is not granted for OmniPilot (github flavor).")
         }
+        if (relativePath.contains('\u0000')) {
+            throw SecurityException("Invalid NUL byte in path: $relativePath")
+        }
         val root = rootDir().canonicalFile
-        val clean = relativePath.trim().trimStart('/')
+        val clean = relativePath.replace('\\', '/').trim().trimStart('/')
         val target = if (clean.isEmpty()) root else File(root, clean).canonicalFile
         if (target != root && !target.path.startsWith(root.path + File.separator)) {
             throw SecurityException("Path escapes external storage root: $relativePath")
@@ -85,7 +88,7 @@ class FlavorStorageImpl : StorageBridge {
     }
 
     override fun read(context: Context, relativePath: String): ByteArray {
-        require(relativePath.trim().trimStart('/').isNotEmpty()) { "Target file path cannot be empty." }
+        require(relativePath.replace('\\', '/').trim().trimStart('/').isNotEmpty()) { "Target file path cannot be empty." }
         val file = resolveSafe(context, relativePath)
         if (!file.exists() || !file.isFile) {
             throw FileNotFoundException("File not found: $relativePath")
@@ -94,7 +97,7 @@ class FlavorStorageImpl : StorageBridge {
     }
 
     override fun write(context: Context, relativePath: String, bytes: ByteArray): Long {
-        require(relativePath.trim().trimStart('/').isNotEmpty()) { "Target file path cannot be empty." }
+        require(relativePath.replace('\\', '/').trim().trimStart('/').isNotEmpty()) { "Target file path cannot be empty." }
         val file = resolveSafe(context, relativePath)
         file.parentFile?.mkdirs()
         file.writeBytes(bytes)
@@ -102,7 +105,7 @@ class FlavorStorageImpl : StorageBridge {
     }
 
     override fun mkdir(context: Context, relativePath: String): Boolean {
-        require(relativePath.trim().trimStart('/').isNotEmpty()) { "Target directory path cannot be empty." }
+        require(relativePath.replace('\\', '/').trim().trimStart('/').isNotEmpty()) { "Target directory path cannot be empty." }
         val dir = resolveSafe(context, relativePath)
         return dir.exists() || dir.mkdirs()
     }

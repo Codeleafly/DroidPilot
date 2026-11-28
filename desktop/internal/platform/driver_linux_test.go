@@ -128,10 +128,15 @@ func TestLinuxWindowAndUiTreeParsers(t *testing.T) {
 		t.Fatalf("unexpected gdbus state mask: %d", m)
 	}
 
-	swayJSON := []byte(`{"id":1,"type":"root","nodes":[{"id":2,"type":"output","nodes":[{"id":3,"type":"con","name":"Firefox","app_id":"firefox","pid":99,"focused":true,"visible":true,"rect":{"x":0,"y":0,"width":1920,"height":1080}}]}]}`)
+	swayJSON := []byte(`{"id":1,"type":"root","nodes":[{"id":2,"type":"output","nodes":[{"id":3,"type":"con","name":"SplitContainer","focused":true,"visible":true,"rect":{"x":0,"y":0,"width":1920,"height":1080},"nodes":[{"id":4,"type":"con","name":"Firefox","app_id":"firefox","pid":99,"focused":true,"visible":true,"rect":{"x":0,"y":0,"width":1920,"height":1080}}]}]}]}`)
 	sElems, sWins, active := parseSwayTree(swayJSON, false)
 	if active != "Firefox" || len(sElems) != 1 || len(sWins) != 1 || sWins[0].AppName != "firefox" {
 		t.Fatalf("unexpected sway tree parse: active=%q elems=%+v wins=%+v", active, sElems, sWins)
+	}
+
+	yArgs := ydotoolScrollArgs(2, -3)
+	if len(yArgs) != 6 || yArgs[0] != "mousemove" || yArgs[1] != "-w" || yArgs[2] != "-x" || yArgs[3] != "2" || yArgs[4] != "-y" || yArgs[5] != "3" {
+		t.Fatalf("unexpected ydotool scroll args: %v", yArgs)
 	}
 
 	pactlSources := "1\talsa_input.pci.mono\tpipewire\ts16le\n2\talsa_output.pci.analog-stereo.monitor\tpipewire\ts16le\n"

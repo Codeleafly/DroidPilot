@@ -13,6 +13,7 @@ import (
 	"math/rand"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -71,11 +72,15 @@ var (
 	procGlobalAlloc                   = modKernel32.NewProc("GlobalAlloc")
 	procGlobalLock                    = modKernel32.NewProc("GlobalLock")
 	procGlobalUnlock                  = modKernel32.NewProc("GlobalUnlock")
+	procGlobalFree                    = modKernel32.NewProc("GlobalFree")
+	procGlobalSize                    = modKernel32.NewProc("GlobalSize")
+	procRtlMoveMemory                 = modKernel32.NewProc("RtlMoveMemory")
 	procShellExecuteW                 = modShell32.NewProc("ShellExecuteW")
 	procMessageBoxW                   = modUser32.NewProc("MessageBoxW")
 	procRegisterHotKey                = modUser32.NewProc("RegisterHotKey")
 	procUnregisterHotKey              = modUser32.NewProc("UnregisterHotKey")
 	procGetMessageW                   = modUser32.NewProc("GetMessageW")
+	procPeekMessageW                  = modUser32.NewProc("PeekMessageW")
 	procPostThreadMessageW            = modUser32.NewProc("PostThreadMessageW")
 	procInitializeTouchInjection      = modUser32.NewProc("InitializeTouchInjection")
 	procInjectTouchInput              = modUser32.NewProc("InjectTouchInput")
@@ -243,6 +248,72 @@ func NewDriver() Driver {
 
 func (d *WindowsDriver) Platform() string  { return "windows" }
 func (d *WindowsDriver) OsVersion() string { return "Windows" }
+
+func copyMemory(dst unsafe.Pointer, src uintptr, size uintptr) {
+	if size == 0 || src == 0 || dst == nil {
+		return
+	}
+	_, _, _ = procRtlMoveMemory.Call(uintptr(dst), src, size)
+}
+
+func sleepCtx(ctx context.Context, dur time.Duration) error {
+	if dur <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(dur)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+var (
+	winEnumOnce sync.Once
+	winEnumCB   uintptr
+	winEnumMu   sync.Mutex
+	winEnumSeq  uintptr
+	winEnumMap  = make(map[uintptr]func(hwnd uintptr) bool)
+)
+
+func getWinEnumCallback() uintptr {
+	winEnumOnce.Do(func() {
+		winEnumCB = syscall.NewCallback(func(hwnd, lparam uintptr) uintptr {
+			winEnumMu.Lock()
+			fn := winEnumMap[lparam]
+			winEnumMu.Unlock()
+			if fn != nil && !fn(hwnd) {
+				return 0
+			}
+			return 1
+		})
+	})
+	return winEnumCB
+}
+
+func enumWindowsWith(proc *syscall.LazyProc, withParent bool, parent uintptr, fn func(hwnd uintptr) bool) {
+	cb := getWinEnumCallback()
+	winEnumMu.Lock()
+	winEnumSeq++
+	if winEnumSeq == 0 {
+		winEnumSeq++
+	}
+	token := winEnumSeq
+	winEnumMap[token] = fn
+	winEnumMu.Unlock()
+	defer func() {
+		winEnumMu.Lock()
+		delete(winEnumMap, token)
+		winEnumMu.Unlock()
+	}()
+	if withParent {
+		_, _, _ = proc.Call(parent, cb, token)
+	} else {
+		_, _, _ = proc.Call(cb, token)
+	}
+}
 func (d *WindowsDriver) Capabilities() []string {
 	return []string{
 		"screenshot", "ui_tree", "tap", "click", "move", "scroll", "swipe",
@@ -746,27 +817,39 @@ func (d *WindowsDriver) Pinch(ctx context.Context, p protocol.PinchParams) error
 		}
 		steps := max(8, min(32, p.DurationMs/16))
 		stepDur := time.Duration(p.DurationMs) * time.Millisecond / time.Duration(steps)
+		touchesDown := false
+		var lastX1, lastY1, lastX2, lastY2 int32
+		releaseTouches := func() {
+			if touchesDown {
+				touchesDown = false
+				injectTouches([]winPointerTouchInfo{
+					makeTouchContact(0, lastX1, lastY1, pointerFlagUp),
+					makeTouchContact(1, lastX2, lastY2, pointerFlagUp),
+				})
+			}
+		}
+		defer releaseTouches()
 		for i := 0; i <= steps; i++ {
 			t := float64(i) / float64(steps)
 			h := startHalf + (endHalf-startHalf)*t
 			x1, y1 := int32(math.Round(float64(p.X)-h)), int32(math.Round(float64(p.Y)-h))
 			x2, y2 := int32(math.Round(float64(p.X)+h)), int32(math.Round(float64(p.Y)+h))
+			lastX1, lastY1, lastX2, lastY2 = x1, y1, x2, y2
 			flags := uint32(pointerFlagInRange | pointerFlagInContact | pointerFlagUpdate)
 			if i == 0 {
 				flags = pointerFlagInRange | pointerFlagInContact | pointerFlagDown
 			}
-			if injectTouches([]winPointerTouchInfo{makeTouchContact(0, x1, y1, flags), makeTouchContact(1, x2, y2, flags)}) {
-				if i < steps {
-					time.Sleep(stepDur)
-				}
-			} else {
+			if !injectTouches([]winPointerTouchInfo{makeTouchContact(0, x1, y1, flags), makeTouchContact(1, x2, y2, flags)}) {
 				break
 			}
-			if i == steps {
-				injectTouches([]winPointerTouchInfo{
-					makeTouchContact(0, x1, y1, pointerFlagUp),
-					makeTouchContact(1, x2, y2, pointerFlagUp),
-				})
+			touchesDown = true
+			if i < steps {
+				if err := sleepCtx(ctx, stepDur); err != nil {
+					releaseTouches()
+					return err
+				}
+			} else {
+				releaseTouches()
 				return nil
 			}
 		}
@@ -799,9 +882,9 @@ func (d *WindowsDriver) MultiTap(ctx context.Context, p protocol.MultiTapParams)
 			contactsUp[i] = makeTouchContact(uint32(i), int32(pt[0]), int32(pt[1]), pointerFlagUp)
 		}
 		if injectTouches(contactsDown) {
-			time.Sleep(time.Duration(p.DurationMs) * time.Millisecond)
+			err := sleepCtx(ctx, time.Duration(p.DurationMs)*time.Millisecond)
 			injectTouches(contactsUp)
-			return nil
+			return err
 		}
 	}
 	for i, pt := range p.Points {
@@ -809,7 +892,9 @@ func (d *WindowsDriver) MultiTap(ctx context.Context, p protocol.MultiTapParams)
 			return err
 		}
 		if i < len(p.Points)-1 && p.StaggerMs > 0 {
-			time.Sleep(time.Duration(p.StaggerMs) * time.Millisecond)
+			if err := sleepCtx(ctx, time.Duration(p.StaggerMs)*time.Millisecond); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -1046,6 +1131,7 @@ func (d *WindowsDriver) Launch(ctx context.Context, p protocol.LaunchParams) (st
 	if len(p.Args) > 0 || filepath.IsAbs(target) {
 		cmd := exec.Command(target, p.Args...)
 		if err := cmd.Start(); err == nil {
+			go func() { _ = cmd.Wait() }()
 			return target, nil
 		}
 	}
@@ -1075,16 +1161,16 @@ func shellExecute(verb, file, args string) error {
 
 func (d *WindowsDriver) ListWindows(ctx context.Context) ([]protocol.WindowInfoDto, error) {
 	fg, _, _ := procGetForegroundWindow.Call()
-	var list []protocol.WindowInfoDto
+	list := make([]protocol.WindowInfoDto, 0, 16)
 
-	cb := syscall.NewCallback(func(hwnd uintptr, lparam uintptr) uintptr {
+	enumWindowsWith(procEnumWindows, false, 0, func(hwnd uintptr) bool {
 		vis, _, _ := procIsWindowVisible.Call(hwnd)
 		if vis == 0 {
-			return 1
+			return true
 		}
 		title := getWindowTitle(hwnd)
 		if strings.TrimSpace(title) == "" {
-			return 1
+			return true
 		}
 		var rc winRect
 		_, _, _ = procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
@@ -1099,9 +1185,8 @@ func (d *WindowsDriver) ListWindows(ctx context.Context) ([]protocol.WindowInfoD
 			Focused:   hwnd == fg,
 			Minimized: icon != 0,
 		})
-		return 1
+		return true
 	})
-	_, _, _ = procEnumWindows.Call(cb, 0)
 	return list, nil
 }
 
@@ -1127,7 +1212,7 @@ func (d *WindowsDriver) FocusWindow(ctx context.Context, p protocol.WindowsParam
 		}
 	}
 	if match == nil {
-		return protocol.WindowInfoDto{}, errors.New("matching window not found")
+		return protocol.WindowInfoDto{}, fmt.Errorf("%w: matching window not found", protocol.CauseTargetNotFound)
 	}
 
 	hwndVal, err := strconv.ParseUint(strings.TrimPrefix(match.ID, "0x"), 16, 64)
@@ -1135,6 +1220,9 @@ func (d *WindowsDriver) FocusWindow(ctx context.Context, p protocol.WindowsParam
 		return protocol.WindowInfoDto{}, err
 	}
 	hwnd := uintptr(hwndVal)
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 
 	if match.Minimized {
 		_, _, _ = procShowWindow.Call(hwnd, uintptr(swRestore))
@@ -1152,9 +1240,20 @@ func (d *WindowsDriver) FocusWindow(ctx context.Context, p protocol.WindowsParam
 	return *match, nil
 }
 
+func openClipboardWithRetry(ctx context.Context) bool {
+	for i := 0; i < 5; i++ {
+		if ok, _, _ := procOpenClipboard.Call(0); ok != 0 {
+			return true
+		}
+		if sleepCtx(ctx, 10*time.Millisecond) != nil {
+			return false
+		}
+	}
+	return false
+}
+
 func (d *WindowsDriver) GetClipboard(ctx context.Context) (string, error) {
-	ok, _, _ := procOpenClipboard.Call(0)
-	if ok == 0 {
+	if !openClipboardWithRetry(ctx) {
 		return "", errors.New("OpenClipboard failed")
 	}
 	defer procCloseClipboard.Call()
@@ -1163,27 +1262,34 @@ func (d *WindowsDriver) GetClipboard(ctx context.Context) (string, error) {
 	if h == 0 {
 		return "", nil
 	}
+	memBytes, _, _ := procGlobalSize.Call(h)
 	ptr, _, _ := procGlobalLock.Call(h)
 	if ptr == 0 {
 		return "", errors.New("GlobalLock failed")
 	}
 	defer procGlobalUnlock.Call(h)
 
-	// Read NUL-terminated UTF-16 string safely (capped at 4M chars)
-	var units []uint16
-	for i := uintptr(0); i < 4*1024*1024; i++ {
-		u := *(*uint16)(unsafe.Pointer(ptr + i*2))
+	if memBytes < 2 {
+		return "", nil
+	}
+	const maxBytes = uintptr(4 * 1024 * 1024 * 2)
+	if memBytes > maxBytes {
+		memBytes = maxBytes
+	}
+	units := make([]uint16, memBytes/2)
+	copyMemory(unsafe.Pointer(&units[0]), ptr, uintptr(len(units)*2))
+	n := len(units)
+	for i, u := range units {
 		if u == 0 {
+			n = i
 			break
 		}
-		units = append(units, u)
 	}
-	return string(utf16.Decode(units)), nil
+	return string(utf16.Decode(units[:n])), nil
 }
 
 func (d *WindowsDriver) SetClipboard(ctx context.Context, text string) error {
-	ok, _, _ := procOpenClipboard.Call(0)
-	if ok == 0 {
+	if !openClipboardWithRetry(ctx) {
 		return errors.New("OpenClipboard failed")
 	}
 	defer procCloseClipboard.Call()
@@ -1199,14 +1305,15 @@ func (d *WindowsDriver) SetClipboard(ctx context.Context, text string) error {
 	}
 	ptr, _, _ := procGlobalLock.Call(hMem)
 	if ptr == 0 {
+		_, _, _ = procGlobalFree.Call(hMem)
 		return errors.New("GlobalLock failed")
 	}
-	dst := unsafe.Slice((*uint16)(unsafe.Pointer(ptr)), len(units))
-	copy(dst, units)
+	_, _, _ = procRtlMoveMemory.Call(ptr, uintptr(unsafe.Pointer(&units[0])), byteLen)
 	_, _, _ = procGlobalUnlock.Call(hMem)
 
 	res, _, _ := procSetClipboardData.Call(uintptr(cfUnicodeText), hMem)
 	if res == 0 {
+		_, _, _ = procGlobalFree.Call(hMem)
 		return errors.New("SetClipboardData failed")
 	}
 	return nil
@@ -1273,6 +1380,9 @@ func ShowConfirmDialog(ctx context.Context, title, description string) bool {
 
 func StartGlobalHotkeyMonitor(ctx context.Context, onTogglePause func(), onDisconnect func()) {
 	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+
 		tid, _, _ := procGetCurrentThreadId.Call()
 		// Ctrl+Alt+P (0x50) -> id 1; Ctrl+Alt+Q (0x51) -> id 2
 		r1, _, _ := procRegisterHotKey.Call(0, 1, uintptr(modControl|modAlt), 0x50)
@@ -1289,11 +1399,6 @@ func StartGlobalHotkeyMonitor(ctx context.Context, onTogglePause func(), onDisco
 			}
 		}()
 
-		go func() {
-			<-ctx.Done()
-			_, _, _ = procPostThreadMessageW.Call(tid, uintptr(wmQuit), 0, 0)
-		}()
-
 		var msg struct {
 			Hwnd    uintptr
 			Message uint32
@@ -1302,6 +1407,19 @@ func StartGlobalHotkeyMonitor(ctx context.Context, onTogglePause func(), onDisco
 			Time    uint32
 			Pt      winPoint
 		}
+		// Force Win32 message queue creation on this locked thread before allowing PostThreadMessageW.
+		_, _, _ = procPeekMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0, 0)
+
+		doneWatch := make(chan struct{})
+		defer close(doneWatch)
+		go func() {
+			select {
+			case <-ctx.Done():
+				_, _, _ = procPostThreadMessageW.Call(tid, uintptr(wmQuit), 0, 0)
+			case <-doneWatch:
+			}
+		}()
+
 		for {
 			ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
 			if int32(ret) <= 0 {

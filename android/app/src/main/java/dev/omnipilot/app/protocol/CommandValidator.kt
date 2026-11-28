@@ -387,6 +387,8 @@ object CommandValidator {
         return normalized
     }
 
+    fun parseKeyRepeat(params: JsonObject): Int = optInt(params, "repeat", 1, 50) ?: 1
+
     fun parseScreenshot(params: JsonObject, defaultIncludeUi: Boolean = true): ValidatedScreenshot {
         val includeUi = optBoolean(params, "includeUi", defaultIncludeUi)
         val method = optString(params, "method") ?: "auto"

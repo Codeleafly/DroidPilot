@@ -4,6 +4,7 @@ package platform
 
 import (
 	"context"
+	"runtime"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -15,10 +16,11 @@ var (
 	modOle32    = syscall.NewLazyDLL("ole32.dll")
 	modOleAut32 = syscall.NewLazyDLL("oleaut32.dll")
 
-	procCoInitializeEx = modOle32.NewProc("CoInitializeEx")
-	procCoUninitialize = modOle32.NewProc("CoUninitialize")
-	procCoCreateInst   = modOle32.NewProc("CoCreateInstance")
-	procSysFreeString  = modOleAut32.NewProc("SysFreeString")
+	procCoInitializeEx   = modOle32.NewProc("CoInitializeEx")
+	procCoUninitialize   = modOle32.NewProc("CoUninitialize")
+	procCoCreateInst     = modOle32.NewProc("CoCreateInstance")
+	procSysFreeString    = modOleAut32.NewProc("SysFreeString")
+	procSysStringByteLen = modOleAut32.NewProc("SysStringByteLen")
 )
 
 type winGUID struct {
@@ -33,18 +35,23 @@ var (
 	iidIUIAutomation   = winGUID{0x30CBE57D, 0xD9D0, 0x452A, [8]byte{0xAB, 0x13, 0x7A, 0xC5, 0xAC, 0x48, 0x25, 0xEE}}
 )
 
-type comUnknown struct {
-	vtbl *uintptr
-}
-
 func comMethod(obj uintptr, index int) uintptr {
-	vtbl := *(*uintptr)(unsafe.Pointer(obj))
-	return *(*uintptr)(unsafe.Pointer(vtbl + uintptr(index)*unsafe.Sizeof(uintptr(0))))
+	if obj == 0 {
+		return 0
+	}
+	var vtbl uintptr
+	copyMemory(unsafe.Pointer(&vtbl), obj, unsafe.Sizeof(vtbl))
+	if vtbl == 0 {
+		return 0
+	}
+	var method uintptr
+	copyMemory(unsafe.Pointer(&method), vtbl+uintptr(index)*unsafe.Sizeof(method), unsafe.Sizeof(method))
+	return method
 }
 
 func comRelease(obj uintptr) {
-	if obj != 0 {
-		syscall.SyscallN(comMethod(obj, 2), obj)
+	if fn := comMethod(obj, 2); fn != 0 {
+		_, _, _ = syscall.SyscallN(fn, obj)
 	}
 }
 
@@ -53,11 +60,12 @@ func bstrToString(bstr uintptr) string {
 		return ""
 	}
 	defer procSysFreeString.Call(bstr)
-	byteLen := *(*uint32)(unsafe.Pointer(bstr - 4))
-	if byteLen == 0 || byteLen > 1024*1024 {
+	byteLen, _, _ := procSysStringByteLen.Call(bstr)
+	if byteLen < 2 || byteLen > 1024*1024 {
 		return ""
 	}
-	units := unsafe.Slice((*uint16)(unsafe.Pointer(bstr)), byteLen/2)
+	units := make([]uint16, byteLen/2)
+	copyMemory(unsafe.Pointer(&units[0]), bstr, uintptr(len(units)*2))
 	return syscall.UTF16ToString(units)
 }
 
@@ -67,6 +75,9 @@ func (d *WindowsDriver) DumpUITree(ctx context.Context, includeAll bool) ([]prot
 	if fg != 0 {
 		activeTitle = getWindowTitle(fg)
 	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 
 	hrInit, _, _ := procCoInitializeEx.Call(0, 2) // COINIT_APARTMENTTHREADED
 	if hrInit == 0 || hrInit == 1 {
@@ -229,26 +240,26 @@ func readUIAElement(elem uintptr, idx int, includeAll bool) (protocol.UiElementD
 
 func collectChildHWNDTree(fg uintptr, includeAll bool) []protocol.UiElementDto {
 	if fg == 0 {
-		return nil
+		return []protocol.UiElementDto{}
 	}
 	out := make([]protocol.UiElementDto, 0, 32)
-	cb := syscall.NewCallback(func(hwnd uintptr, lparam uintptr) uintptr {
+	enumWindowsWith(procEnumChildWindows, true, fg, func(hwnd uintptr) bool {
 		if len(out) >= 400 {
-			return 0
+			return false
 		}
 		vis, _, _ := procIsWindowVisible.Call(hwnd)
 		if vis == 0 {
-			return 1
+			return true
 		}
 		var rc winRect
 		_, _, _ = procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
 		if rc.Right <= rc.Left || rc.Bottom <= rc.Top {
-			return 1
+			return true
 		}
 		title := strings.TrimSpace(getWindowTitle(hwnd))
 		cls := strings.TrimSpace(getWindowClass(hwnd))
 		if !includeAll && title == "" {
-			return 1
+			return true
 		}
 		bounds := protocol.BoundsDto{Left: int(rc.Left), Top: int(rc.Top), Right: int(rc.Right), Bottom: int(rc.Bottom)}
 		out = append(out, protocol.UiElementDto{
@@ -260,8 +271,7 @@ func collectChildHWNDTree(fg uintptr, includeAll bool) []protocol.UiElementDto {
 			Clickable: true,
 			Enabled:   true,
 		})
-		return 1
+		return true
 	})
-	_, _, _ = procEnumChildWindows.Call(fg, cb, 0)
 	return out
 }

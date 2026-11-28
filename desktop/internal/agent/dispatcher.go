@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/Codeleafly/OmniPilot/desktop/internal/auth"
@@ -88,18 +89,26 @@ func (d *Dispatcher) Handle(ctx context.Context, sender BinarySender, id, comman
 
 func mapErrorCode(err error) string {
 	switch {
+	case errors.Is(err, protocol.CauseUnknownCommand):
+		return protocol.ErrUnknownCommand
+	case errors.Is(err, protocol.CauseInvalidPayload):
+		return protocol.ErrInvalidPayload
+	case errors.Is(err, protocol.CauseTargetNotFound):
+		return protocol.ErrTargetNotFound
+	case errors.Is(err, protocol.CauseAudioBlocked):
+		return protocol.ErrAudioBlockedByApp
+	case errors.Is(err, protocol.CauseUnsupported), errors.Is(err, ErrUnsupported):
+		return protocol.ErrUnsupported
 	case errors.Is(err, safety.ErrPausedByUser):
 		return protocol.ErrPausedByUser
 	case errors.Is(err, safety.ErrUserDenied):
 		return protocol.ErrUserDenied
-	case errors.Is(err, files.ErrStoragePermission):
+	case errors.Is(err, files.ErrStoragePermission), errors.Is(err, os.ErrPermission):
 		return protocol.ErrStoragePermission
-	case errors.Is(err, ErrUnsupported):
-		return protocol.ErrUnsupported
 	case errors.Is(err, context.DeadlineExceeded):
 		return protocol.ErrTimeout
 	default:
-		return protocol.ErrInvalidPayload
+		return protocol.ErrInternal
 	}
 }
 
@@ -107,13 +116,17 @@ func (d *Dispatcher) execute(ctx context.Context, sender BinarySender, id, comma
 	switch command {
 	case "device_info":
 		screen, _ := d.Driver.GetScreenInfo()
+		caps := d.Driver.Capabilities()
+		if caps == nil {
+			caps = []string{}
+		}
 		return map[string]any{
 			"deviceName":    d.DeviceName,
 			"platform":      d.Driver.Platform(),
 			"osVersion":     d.Driver.OsVersion(),
 			"arch":          runtime.GOARCH,
 			"appVersion":    protocol.AppVersion,
-			"capabilities":  d.Driver.Capabilities(),
+			"capabilities":  caps,
 			"activeWindow":  d.Driver.ActiveWindowTitle(),
 			"paused":        d.Gate.IsPaused(),
 			"screen":        screen,
@@ -134,6 +147,9 @@ func (d *Dispatcher) execute(ctx context.Context, sender BinarySender, id, comma
 		elems, activeWin, err := d.Driver.DumpUITree(ctx, inc)
 		if err != nil {
 			return nil, err
+		}
+		if elems == nil {
+			elems = []protocol.UiElementDto{}
 		}
 		screen, _ := d.Driver.GetScreenInfo()
 		return map[string]any{
@@ -157,7 +173,9 @@ func (d *Dispatcher) execute(ctx context.Context, sender BinarySender, id, comma
 		activeWin := capRes.ActiveWindow
 		if p.IncludeUi {
 			if tree, aw, derr := d.Driver.DumpUITree(ctx, d.Gate.IncludeAllNodes()); derr == nil {
-				elems = tree
+				if tree != nil {
+					elems = tree
+				}
 				if aw != "" {
 					activeWin = aw
 				}
@@ -344,6 +362,9 @@ func (d *Dispatcher) execute(ctx context.Context, sender BinarySender, id, comma
 			if err != nil {
 				return nil, err
 			}
+			if wins == nil {
+				wins = []protocol.WindowInfoDto{}
+			}
 			return map[string]any{"windows": wins}, nil
 		}
 		win, err := d.Driver.FocusWindow(ctx, p)
@@ -406,6 +427,9 @@ func (d *Dispatcher) execute(ctx context.Context, sender BinarySender, id, comma
 		if err != nil {
 			return nil, err
 		}
+		if entries == nil {
+			entries = []protocol.FileEntryDto{}
+		}
 		return map[string]any{"path": p.Path, "entries": entries}, nil
 
 	case "files.read":
@@ -436,10 +460,10 @@ func (d *Dispatcher) execute(ctx context.Context, sender BinarySender, id, comma
 			return nil, err
 		}
 		if uploaded == nil {
-			return nil, errors.New("missing binary upload payload for files.write")
+			return nil, fmt.Errorf("%w: missing binary upload payload for files.write", protocol.CauseInvalidPayload)
 		}
-		if p.Sha256 != "" && auth.Sha256Hex(uploaded) != p.Sha256 {
-			return nil, errors.New("files.write SHA-256 checksum mismatch")
+		if p.Sha256 != "" && !strings.EqualFold(auth.Sha256Hex(uploaded), p.Sha256) {
+			return nil, fmt.Errorf("%w: files.write SHA-256 checksum mismatch", protocol.CauseInvalidPayload)
 		}
 		ok := d.Gate.RequestConfirmationIfNeeded(
 			ctx,
@@ -485,7 +509,7 @@ func (d *Dispatcher) execute(ctx context.Context, sender BinarySender, id, comma
 		return d.Driver.RunShell(ctx, p)
 
 	default:
-		return nil, fmt.Errorf("%w: unknown command %q", os.ErrInvalid, command)
+		return nil, fmt.Errorf("%w: unknown command %q", protocol.CauseUnknownCommand, command)
 	}
 }
 
@@ -527,9 +551,15 @@ func (d *Dispatcher) executeCombo(ctx context.Context, rawParams json.RawMessage
 	}
 
 	completed := 0
-	for _, st := range p.Steps {
+	for i, st := range p.Steps {
 		if d.Gate.IsPaused() {
 			return nil, safety.ErrPausedByUser
+		}
+		var b json.RawMessage
+		if i < len(p.RawSteps) {
+			b = p.RawSteps[i]
+		} else {
+			b, _ = json.Marshal(st)
 		}
 		switch st.Type {
 		case "wait":
@@ -541,7 +571,6 @@ func (d *Dispatcher) executeCombo(ctx context.Context, rawParams json.RawMessage
 				return nil, safety.ErrPausedByUser
 			}
 		case "tap":
-			b, _ := json.Marshal(st)
 			tp, err := protocol.ParseTap(b, false)
 			if err != nil {
 				return nil, err
@@ -550,7 +579,6 @@ func (d *Dispatcher) executeCombo(ctx context.Context, rawParams json.RawMessage
 				return nil, err
 			}
 		case "click":
-			b, _ := json.Marshal(st)
 			cp, err := protocol.ParseClick(b)
 			if err != nil {
 				return nil, err
@@ -559,7 +587,6 @@ func (d *Dispatcher) executeCombo(ctx context.Context, rawParams json.RawMessage
 				return nil, err
 			}
 		case "move":
-			b, _ := json.Marshal(st)
 			mp, err := protocol.ParseMove(b)
 			if err != nil {
 				return nil, err
@@ -568,7 +595,6 @@ func (d *Dispatcher) executeCombo(ctx context.Context, rawParams json.RawMessage
 				return nil, err
 			}
 		case "scroll":
-			b, _ := json.Marshal(st)
 			sp, err := protocol.ParseScroll(b)
 			if err != nil {
 				return nil, err
@@ -577,7 +603,6 @@ func (d *Dispatcher) executeCombo(ctx context.Context, rawParams json.RawMessage
 				return nil, err
 			}
 		case "swipe":
-			b, _ := json.Marshal(st)
 			sw, err := protocol.ParseSwipe(b)
 			if err != nil {
 				return nil, err
@@ -586,7 +611,6 @@ func (d *Dispatcher) executeCombo(ctx context.Context, rawParams json.RawMessage
 				return nil, err
 			}
 		case "multi_tap":
-			b, _ := json.Marshal(st)
 			mt, err := protocol.ParseMultiTap(b)
 			if err != nil {
 				return nil, err
@@ -595,7 +619,6 @@ func (d *Dispatcher) executeCombo(ctx context.Context, rawParams json.RawMessage
 				return nil, err
 			}
 		case "joystick":
-			b, _ := json.Marshal(st)
 			jp, err := protocol.ParseJoystick(b)
 			if err != nil {
 				return nil, err
@@ -604,7 +627,6 @@ func (d *Dispatcher) executeCombo(ctx context.Context, rawParams json.RawMessage
 				return nil, err
 			}
 		case "key":
-			b, _ := json.Marshal(st)
 			kp, err := protocol.ParseKey(b)
 			if err != nil {
 				return nil, err
@@ -613,7 +635,7 @@ func (d *Dispatcher) executeCombo(ctx context.Context, rawParams json.RawMessage
 				return nil, err
 			}
 		default:
-			return nil, fmt.Errorf("unsupported combo step type %q", st.Type)
+			return nil, fmt.Errorf("%w: unsupported combo step type %q", protocol.CauseInvalidPayload, st.Type)
 		}
 		completed++
 	}

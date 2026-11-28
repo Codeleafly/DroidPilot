@@ -702,7 +702,7 @@ func (d *DarwinDriver) FocusWindow(ctx context.Context, p protocol.WindowsParams
 	}
 	match, ok := matchWindow(wins, p)
 	if !ok {
-		return protocol.WindowInfoDto{}, errors.New("matching window not found")
+		return protocol.WindowInfoDto{}, fmt.Errorf("%w: matching window not found", protocol.CauseTargetNotFound)
 	}
 
 	var cTitle *C.char

@@ -57,6 +57,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -724,11 +725,21 @@ class PilotForegroundService : Service() {
 
                 "key" -> {
                     val normalizedKey = CommandValidator.parseKey(params)
+                    val repeatCount = CommandValidator.parseKeyRepeat(params)
                     val acc = requireAccessibility()
-                    val ok = withContext(Dispatchers.Main) {
-                        acc.performNamedGlobalAction(normalizedKey)
+                    var ok = true
+                    for (idx in 0 until repeatCount) {
+                        val stepOk = withContext(Dispatchers.Main) {
+                            acc.performNamedGlobalAction(normalizedKey)
+                        }
+                        if (!stepOk) ok = false
+                        if (idx < repeatCount - 1) delay(40L)
                     }
-                    buildJsonObject { put("performed", ok); put("key", normalizedKey) }
+                    buildJsonObject {
+                        put("performed", ok)
+                        put("key", normalizedKey)
+                        put("repeat", repeatCount)
+                    }
                 }
 
                 "launch" -> {

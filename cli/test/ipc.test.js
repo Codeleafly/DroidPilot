@@ -514,3 +514,50 @@ test('fails pending commands immediately on abrupt disconnect without breaking o
   assert.equal(okRes.ok, true);
   assert.equal(okRes.data.alive, true);
 });
+
+test('rejects inconsistent binary totalChunks and unwritable socket writes immediately', async (t) => {
+  const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'omnipilot-chunks-'));
+  const stateDir = path.join(workDir, '.state');
+  t.after(async () => {
+    await fs.rm(workDir, { recursive: true, force: true });
+  });
+
+  const daemon = await startDaemonInstance({
+    host: '127.0.0.1',
+    port: 0,
+    stateDir,
+    heartbeatIntervalMs: 0,
+  });
+  t.after(async () => {
+    await daemon.stop('test_cleanup');
+  });
+
+  const client = await connectMockClient(daemon.smartUrl, {
+    deviceId: 'chunk-device',
+    platform: 'linux',
+    sdkInt: null,
+    handler: async ({ msg, sendBinary }) => {
+      if (msg.command === 'screenshot') {
+        sendBinary({ id: msg.id, kind: 'screenshot', mime: 'image/png', chunkIndex: 0, totalChunks: 2 }, Buffer.from('a'));
+        sendBinary({ id: msg.id, kind: 'screenshot', mime: 'image/png', chunkIndex: 1, totalChunks: 3 }, Buffer.from('b'));
+      }
+    },
+  });
+  t.after(() => client.close());
+
+  daemon.wsServer.on('protocol_error', () => {});
+  const badChunksRes = await daemon.wsServer.sendCommand(
+    'screenshot',
+    { includeUi: false, method: 'auto' },
+    { target: 'chunk-device', timeoutMs: 4000 },
+  );
+  assert.equal(badChunksRes.ok, false);
+  assert.equal(badChunksRes.error.code, ERROR_CODES.ERR_INVALID_PAYLOAD);
+
+  // Simulate half-closed/destroyed socket before cleanup fires
+  const active = daemon.wsServer.activeSessions.get('chunk-device');
+  active.socket.destroy();
+  const offlineRes = await daemon.wsServer.sendCommand('device_info', {}, { target: 'chunk-device', timeoutMs: 4000 });
+  assert.equal(offlineRes.ok, false);
+  assert.equal(offlineRes.error.code, ERROR_CODES.ERR_DEVICE_OFFLINE);
+});

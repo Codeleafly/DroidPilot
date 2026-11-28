@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -103,6 +105,12 @@ func recordMicWaveIn(ctx context.Context, durationSec int) (protocol.AudioCaptur
 		LpData:         uintptr(unsafe.Pointer(&buf[0])),
 		DwBufferLength: uint32(len(buf)),
 	}
+	var pinner runtime.Pinner
+	pinner.Pin(&buf[0])
+	pinner.Pin(&hdr)
+	defer pinner.Unpin()
+	defer procWaveInClose.Call(hWaveIn)
+
 	if r, _, _ := procWaveInPrepareHeader.Call(hWaveIn, uintptr(unsafe.Pointer(&hdr)), unsafe.Sizeof(hdr)); r != 0 {
 		return protocol.AudioCaptureResult{}, fmt.Errorf("waveInPrepareHeader failed (%d)", r)
 	}
@@ -120,15 +128,20 @@ func recordMicWaveIn(ctx context.Context, durationSec int) (protocol.AudioCaptur
 		if ctx.Err() != nil {
 			break
 		}
-		if hdr.DwFlags&0x00000001 != 0 { // WHDR_DONE
+		if atomic.LoadUint32(&hdr.DwFlags)&0x00000001 != 0 { // WHDR_DONE
 			break
 		}
-		time.Sleep(25 * time.Millisecond)
+		if sleepCtx(ctx, 25*time.Millisecond) != nil {
+			break
+		}
 	}
 	_, _, _ = procWaveInStop.Call(hWaveIn)
 	_, _, _ = procWaveInReset.Call(hWaveIn)
+	if ctx.Err() != nil {
+		return protocol.AudioCaptureResult{}, ctx.Err()
+	}
 
-	recorded := int(hdr.DwBytesRecorded)
+	recorded := int(atomic.LoadUint32(&hdr.DwBytesRecorded))
 	if recorded > len(buf) {
 		recorded = len(buf)
 	}
@@ -147,6 +160,9 @@ func recordMicWaveIn(ctx context.Context, durationSec int) (protocol.AudioCaptur
 }
 
 func recordWasapiLoopback(ctx context.Context, durationSec int) (protocol.AudioCaptureResult, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	hrInit, _, _ := procCoInitializeEx.Call(0, 0) // COINIT_MULTITHREADED
 	if hrInit == 0 || hrInit == 1 {
 		defer procCoUninitialize.Call()
@@ -189,10 +205,12 @@ func recordWasapiLoopback(ctx context.Context, durationSec int) (protocol.AudioC
 	}
 	defer procCoTaskMemFree.Call(fmtPtr)
 
-	mixFmt := *(*winWaveFormatEx)(unsafe.Pointer(fmtPtr))
+	var mixFmt winWaveFormatEx
+	copyMemory(unsafe.Pointer(&mixFmt), fmtPtr, unsafe.Sizeof(mixFmt))
 	isFloat := mixFmt.WFormatTag == 3 // WAVE_FORMAT_IEEE_FLOAT
 	if mixFmt.WFormatTag == 0xFFFE {  // WAVE_FORMAT_EXTENSIBLE
-		subFmt := *(*winGUID)(unsafe.Pointer(fmtPtr + 24))
+		var subFmt winGUID
+		copyMemory(unsafe.Pointer(&subFmt), fmtPtr+24, unsafe.Sizeof(subFmt))
 		// KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: 00000003-...
 		isFloat = subFmt.Data1 == 3
 	}
@@ -224,15 +242,18 @@ func recordWasapiLoopback(ctx context.Context, durationSec int) (protocol.AudioC
 	chans := max(1, int(mixFmt.NChannels))
 	frameSize := chans * max(1, bytesPerSample)
 
+	var rawScratch []byte
 	for time.Now().Before(deadline) {
 		if ctx.Err() != nil {
-			break
+			return protocol.AudioCaptureResult{}, ctx.Err()
 		}
 		var packetFrames uint32
 		// GetNextPacketSize -> slot 5
 		hr, _, _ = syscall.SyscallN(comMethod(capPtr, 5), capPtr, uintptr(unsafe.Pointer(&packetFrames)))
 		if hr != 0 || packetFrames == 0 {
-			time.Sleep(10 * time.Millisecond)
+			if sleepCtx(ctx, 10*time.Millisecond) != nil {
+				return protocol.AudioCaptureResult{}, ctx.Err()
+			}
 			continue
 		}
 		for packetFrames > 0 {
@@ -249,7 +270,14 @@ func recordWasapiLoopback(ctx context.Context, durationSec int) (protocol.AudioC
 				zeros := make([]byte, nFrames*2)
 				monoPcm.Write(zeros)
 			} else {
-				raw := unsafe.Slice((*byte)(unsafe.Pointer(dataPtr)), nFrames*frameSize)
+				rawLen := nFrames * frameSize
+				if cap(rawScratch) < rawLen {
+					rawScratch = make([]byte, rawLen)
+				}
+				raw := rawScratch[:rawLen]
+				if rawLen > 0 {
+					copyMemory(unsafe.Pointer(&raw[0]), dataPtr, uintptr(rawLen))
+				}
 				appendMono16(&monoPcm, raw, nFrames, chans, bytesPerSample, isFloat)
 			}
 			// ReleaseBuffer -> slot 4
@@ -290,12 +318,25 @@ func appendMono16(dst *bytes.Buffer, raw []byte, nFrames, chans, bps int, isFloa
 		base := f * chans * bps
 		for c := 0; c < chans; c++ {
 			off := base + c*bps
-			if isFloat && bps == 4 {
+			if off+bps > len(raw) {
+				break
+			}
+			switch {
+			case isFloat && bps == 4:
 				bits := binary.LittleEndian.Uint32(raw[off : off+4])
 				v := float64(math.Float32frombits(bits))
 				sum += human.Clamp(v, -1.0, 1.0) * 32767.0
-			} else if bps == 2 {
+			case bps == 1:
+				sum += (float64(raw[off]) - 128.0) * 256.0
+			case bps == 2:
 				sum += float64(int16(binary.LittleEndian.Uint16(raw[off : off+2])))
+			case bps == 3:
+				u := uint32(raw[off]) | uint32(raw[off+1])<<8 | uint32(raw[off+2])<<16
+				s := int32(u<<8) >> 8
+				sum += float64(s) / 256.0
+			case bps == 4:
+				s := int32(binary.LittleEndian.Uint32(raw[off : off+4]))
+				sum += float64(s) / 65536.0
 			}
 		}
 		avg := int16(human.Clamp(math.Round(sum/float64(chans)), -32768, 32767))

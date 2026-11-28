@@ -26,6 +26,7 @@ import (
 
 const wsMagicGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 const binaryChunkSize = 512 * 1024
+const maxIncomingBinaryChunks = 100_000
 
 type ConnectionState string
 
@@ -134,8 +135,20 @@ func (c *Client) Wait() {
 	}
 }
 
+func closeStopChLocked(ch chan struct{}) {
+	if ch == nil {
+		return
+	}
+	select {
+	case <-ch:
+	default:
+		close(ch)
+	}
+}
+
 func (c *Client) Disconnect(clearCredentials bool) {
 	c.mu.Lock()
+	wasActive := c.shouldRun || c.state != StateDisconnected || c.conn != nil
 	c.shouldRun = false
 	if c.cmdCancel != nil {
 		c.cmdCancel()
@@ -150,23 +163,19 @@ func (c *Client) Disconnect(clearCredentials bool) {
 	}
 	stopCh := c.stopCh
 	c.stopCh = nil
+	closeStopChLocked(stopCh)
 	c.mu.Unlock()
 
 	if conn != nil {
-		c.writeRawFrame(conn, func() ([]byte, error) {
+		_ = c.writeRawFrame(conn, func() ([]byte, error) {
 			return EncodeCloseFrame(1000, "User disconnected", true)
 		})
 		_ = conn.Close()
 	}
-	if stopCh != nil {
-		select {
-		case <-stopCh:
-		default:
-			close(stopCh)
-		}
-	}
 	c.clearIncoming()
-	c.setStatus(StateDisconnected, "", "")
+	if wasActive {
+		c.setStatus(StateDisconnected, "", "")
+	}
 }
 
 func (c *Client) SendCommandResponse(id string, ok bool, data any, cmdErr *protocol.CmdErrorDto) error {
@@ -278,7 +287,7 @@ func (c *Client) setStatus(state ConnectionState, host, errMsg string) {
 func (c *Client) connectionLoop(stopCh chan struct{}) {
 	for {
 		c.mu.Lock()
-		if !c.shouldRun {
+		if !c.shouldRun || c.stopCh != stopCh {
 			c.mu.Unlock()
 			return
 		}
@@ -293,32 +302,40 @@ func (c *Client) connectionLoop(stopCh chan struct{}) {
 			c.setStatus(StateConnecting, host, "")
 		}
 
-		closeCode, reason, err := c.runOnce(endpoint, host)
+		closeCode, reason, err := c.runOnce(stopCh, endpoint, host)
 
 		c.mu.Lock()
-		if c.cmdCancel != nil {
-			c.cmdCancel()
-			c.cmdCancel = nil
+		isOwner := c.stopCh == stopCh
+		if isOwner {
+			if c.cmdCancel != nil {
+				c.cmdCancel()
+				c.cmdCancel = nil
+			}
+			c.conn = nil
 		}
-		c.conn = nil
-		shouldRun := c.shouldRun
+		shouldRun := c.shouldRun && isOwner
 		c.mu.Unlock()
+		if !isOwner {
+			return
+		}
 		c.clearIncoming()
 
 		if !shouldRun || closeCode == 4001 || closeCode == 4003 {
 			c.mu.Lock()
-			c.shouldRun = false
+			isOwner = c.stopCh == stopCh
+			if isOwner {
+				c.shouldRun = false
+				closeStopChLocked(stopCh)
+			}
 			c.mu.Unlock()
+			if !isOwner {
+				return
+			}
 			msg := reason
 			if msg == "" && err != nil {
 				msg = err.Error()
 			}
 			c.setStatus(StateDisconnected, host, msg)
-			select {
-			case <-stopCh:
-			default:
-				close(stopCh)
-			}
 			return
 		}
 
@@ -331,8 +348,14 @@ func (c *Client) connectionLoop(stopCh chan struct{}) {
 			delay = 15 * time.Second
 		}
 		c.mu.Lock()
-		c.reconnectTry++
+		isOwner = c.stopCh == stopCh
+		if isOwner {
+			c.reconnectTry++
+		}
 		c.mu.Unlock()
+		if !isOwner {
+			return
+		}
 
 		errText := reason
 		if errText == "" && err != nil {
@@ -348,7 +371,7 @@ func (c *Client) connectionLoop(stopCh chan struct{}) {
 	}
 }
 
-func (c *Client) runOnce(endpointURL, hostLabel string) (int, string, error) {
+func (c *Client) runOnce(stopCh chan struct{}, endpointURL, hostLabel string) (int, string, error) {
 	conn, br, buffered, err := dialWebSocket(endpointURL)
 	if err != nil {
 		return 1006, err.Error(), err
@@ -359,7 +382,7 @@ func (c *Client) runOnce(endpointURL, hostLabel string) (int, string, error) {
 	defer cancel()
 
 	c.mu.Lock()
-	if !c.shouldRun {
+	if !c.shouldRun || c.stopCh != stopCh {
 		c.mu.Unlock()
 		return 1000, "stopped", nil
 	}
@@ -474,13 +497,11 @@ func (c *Client) handleTextMessage(ctx context.Context, conn net.Conn, raw strin
 	case "auth_error":
 		c.mu.Lock()
 		c.shouldRun = false
-		host := c.hostLabel
 		c.mu.Unlock()
 		msg := env.Message
 		if msg == "" {
 			msg = "Authentication failed (" + env.Code + ")"
 		}
-		c.setStatus(StateDisconnected, host, msg)
 		return 4001, msg, true
 
 	case "ping":
@@ -512,12 +533,18 @@ func (c *Client) handleBinaryMessage(raw []byte) {
 	if err != nil {
 		return
 	}
-	if meta.ChunkIndex < 0 || meta.TotalChunks < 1 || meta.ChunkIndex >= meta.TotalChunks {
+	if meta.ChunkIndex < 0 || meta.TotalChunks < 1 || meta.TotalChunks > maxIncomingBinaryChunks || meta.ChunkIndex >= meta.TotalChunks {
 		return
 	}
 	c.inMu.Lock()
 	defer c.inMu.Unlock()
 	if len(c.inChunks) >= 64 && c.inChunks[meta.ID] == nil {
+		return
+	}
+	if prevTotal, exists := c.inTotals[meta.ID]; exists && prevTotal != meta.TotalChunks {
+		delete(c.inChunks, meta.ID)
+		delete(c.inTotals, meta.ID)
+		delete(c.inExpected, meta.ID)
 		return
 	}
 	c.inTotals[meta.ID] = meta.TotalChunks
@@ -580,8 +607,11 @@ func dialWebSocket(endpointURL string) (net.Conn, *bufio.Reader, []byte, error) 
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	if u.Hostname() == "" {
+		return nil, nil, nil, errors.New("websocket URL missing hostname")
+	}
 	host := u.Host
-	if !strings.Contains(u.Host, ":") || (strings.HasPrefix(u.Host, "[") && strings.HasSuffix(u.Host, "]")) {
+	if u.Port() == "" {
 		if u.Scheme == "wss" {
 			host = net.JoinHostPort(u.Hostname(), "443")
 		} else {
