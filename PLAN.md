@@ -1,146 +1,214 @@
-# PLAN.md — DroidPilot Architecture & Implementation Blueprint
+# PLAN.md — OmniPilot Architecture & Implementation Blueprint
 
-> **Goal:** Build **DroidPilot**, an open-source, zero-ADB remote Android control platform consisting of a **zero-dependency Node.js ESM CLI (`droidpilot` / `droidc`)** and a **Kotlin Android companion APK/AAB**, engineered specifically so shell-capable AI agents (e.g., Antigravity, Claude Code, Codex) and developers can inspect screens, extract exact UI coordinates, dispatch multi-touch gestures, capture internal audio, and access files over `ws://` or VPS `wss://`.
+> **Goal:** Build **OmniPilot** (`v1.0.0`), an open-source, zero-dependency cross-platform remote automation bridge across **Android, Windows, Linux, and macOS**, engineered so shell-capable AI coding agents (e.g., Antigravity, Claude Code, Codex) and developers can inspect screens, extract exact UI coordinates, dispatch mouse/keyboard/multi-touch gestures, manage desktop windows, capture audio, access root-jailed/scoped files, and run gated desktop commands over `ws://` or VPS `wss://`.
 
 ---
 
 ## 1. System Topology & Workflow
 
-Unlike traditional phone agents that embed an LLM loop inside the tool itself, DroidPilot acts as the **Eyes & Hands** controlled by an external AI agent (or human script) via CLI flags:
+Unlike agents that embed an LLM inside each device client, OmniPilot cleanly separates **Eyes & Hands** from reasoning across a single multi-device daemon:
 
 ```text
-+-----------------------+        one-shot CLI flags        +------------------------------+
-| AI Agent / Shell User |  ----------------------------->  | droidpilot / droidc CLI      |
-| (Termux or VPS)       |  <-- ./screenshots_droidC/*.png  | (Pure Node.js ESM, zero dep) |
-|                       |      ./screenshots_droidC/*.json +--------------+---------------+
-+-----------------------+                                                 |
++-----------------------+        one-shot CLI flags        +--------------------------------+
+| AI Agent / Shell User |  ----------------------------->  | omnipilot / omnic CLI (`cli/`) |
+| (Termux, Local, VPS)  |  <-- ./screenshots_omniC/*.png   | (Pure Node.js ESM, 0 runtime   |
+|                       |      ./screenshots_omniC/*.json  |  npm deps, targets via --target|
++-----------------------+                                  +---------------+----------------+
+                                                                           |
                                                                 Local IPC Unix Socket
-                                                                 (.droidpilot/ipc.sock)
-                                                                          |
-+-----------------------+       ws://127.0.0.1:8765        +--------------v---------------+
-| Android Phone (APK)   |  <============================>  | droidpilot serve Daemon      |
-| - AccessibilityService|     OR wss://vps.domain.com      | - Custom RFC 6455 WS Server  |
-| - MediaProjection     |     (HMAC-SHA256 Auth + Binary)  | - Pairing & Session Manager  |
-| - AudioPlaybackCapture|                                  | - Request/Response Router    |
-| - Storage Bridge      |                                  +------------------------------+
-+-----------------------+
+                                                            (~/.omnipilot/ipc.sock, 0600)
+                                                                           |
++-----------------------+      ws://127.0.0.1:8765         +---------------v----------------+
+| Android App           |  <============================>  | omnipilot serve Daemon         |
+| (`dev.omnipilot.app`) |      OR wss://vps.domain.com     | - Custom RFC 6455 WS Server    |
+| - Accessibility + IME |      (HMAC-SHA256 + Binary)      | - Multi-Device Router (max 32) |
+| - MediaProjection/WAV |                                  | - Single-Use Pair + Token Auth |
++-----------------------+      ws:// or wss://             +---------------+----------------+
+                                                                           |
+                                           +-------------------------------+-------------------------------+
+                                           |                                                               |
+                          +----------------v----------------+                             +----------------v----------------+
+                          | Windows / Linux Agent (`Go`)    |                             | macOS Agent (`Go + CGo`)        |
+                          | (`omnipilot-agent`, CGO=0)      |                             | (`omnipilot-agent`, CGO=1)      |
+                          | - Win32/UIA/SendInput/WASAPI    |                             | - CGEvent / AXUIElement         |
+                          | - X11/Wayland/AT-SPI2/Pulse/PW  |                             | - screencapture / AudioQueue    |
+                          +---------------------------------+                             +---------------------------------+
 ```
 
-### Typical AI Agent Loop
-1. Human starts daemon on Termux or VPS: `droidc serve` (prints smart connection URL).
-2. Human opens **DroidPilot APK** on phone -> pastes URL -> taps **Connect**.
-3. AI agent executes `droidc screenshot --json` -> CLI sends capture request over WebSocket -> APK captures PNG + dumps Accessibility UI tree -> CLI writes:
-   - `./screenshots_droidC/shot_<ts>.png`
-   - `./screenshots_droidC/shot_<ts>.json` (every visible UI node with exact bounds & center `(x, y)`)
-4. AI agent reads the PNG image (visual understanding) and JSON (exact pixel coordinates) using its file-read tool.
-5. AI agent issues `droidc tap --x 540 --y 1180` or `droidc pinch --x 540 --y 1200 --scale 1.8` -> APK executes real multi-touch gesture via `AccessibilityService.dispatchGesture()`.
+### Typical Multi-Device AI Agent Loop
+1. Start the daemon once: `omnic serve` (prints the first smart pairing URL).
+2. Connect one or more devices:
+   - First device uses the URL printed by `omnic serve`.
+   - Additional devices run `omnic pair` to mint a fresh single-use pairing URL (`/?code=XXXX-XXXX`).
+3. Inspect connected devices with `omnic devices --json` (optional when only 1 device is connected; required to choose `--target <deviceId|platform|name>` when multiple devices are active).
+4. Capture visual + structural state: `omnic screenshot --target android --json` or `omnic screenshot --target windows --json`, writing paired files:
+   - `./screenshots_omniC/shot_<ts>.png`
+   - `./screenshots_omniC/shot_<ts>.json`
+5. Read the PNG image and UI coordinate JSON, then dispatch device-appropriate actions (`tap`, `click`, `move`, `scroll`, `swipe`, `pinch`, `type`, `key`, `hotkey`, `windows`, `files`, `audio`, `shell`).
 
 ---
 
 ## 2. Repository Structure & Naming
 
-- **Repository / Project Name:** `DroidPilot`
-- **CLI Binary Names:** `droidpilot` and short alias `droidc`
+- **Project Name:** `OmniPilot` (`v1.0.0`)
+- **CLI Binary Names:** `omnipilot` and short alias `omnic`
+- **Desktop Companion Binary:** `omnipilot-agent`
+- **Android Application ID:** `dev.omnipilot.app` (`minSdk = 26`, `targetSdk = 35`)
+- **State Directory:** `~/.omnipilot/` (override via `OMNIPILOT_HOME` for CLI, `--state-dir` for `omnipilot-agent`)
 - **Default Output Directories (relative to CWD, overridable via `--out-dir`):**
-  - Screenshots + UI JSONs: `./screenshots_droidC/`
-  - Internal Audio clips: `./audio_droidC/`
-  - Downloaded device files: `./files_droidC/`
+  - Screenshots + UI JSONs: `./screenshots_omniC/`
+  - Audio clips (`.wav`): `./audio_omniC/`
+  - Downloaded device files: `./files_omniC/`
 
 ```text
-DroidPilot/
-├── AGENTS.md                         # Concise AI agent instructions & hard constraints
-├── PLAN.md                           # This detailed architectural & UI specification
-├── README.md                         # Human quickstart, VPS setup, Android 13+ Restricted Settings guide
-├── .gitignore
+OmniPilot/
+├── AGENTS.md                         # AI engineering rules, build/test policy & safety invariants
+├── PLAN.md                           # This architectural & protocol blueprint
+├── README.md                         # Quickstart, desktop flags, CLI reference, Android 13+ guide
+├── .gitignore                        # Ignores .omnipilot/, capture/output dirs, keystores, Gradle outputs
 ├── .github/
 │   └── workflows/
-│       ├── ci.yml                    # Push/PR: Node ESM tests + Android Lint/UnitTest/githubDebug APK
-│       └── release.yml               # Tag v*: Signed github APK + play AAB + SHA-256 checksums
+│       ├── ci.yml                    # Push/PR: cli-test (Node 20/22), desktop-check (Win/Linux/macOS), android-check
+│       └── release.yml               # Tag v*: verify + 5-target desktop builds + github APK + play AAB + tarball
 ├── cli/
-│   ├── package.json                  # "type": "module", "dependencies": {}, bin: droidpilot & droidc
+│   ├── package.json                  # "type": "module", "dependencies": {}, bin: omnipilot & omnic
 │   ├── bin/
-│   │   └── droidpilot.js             # Entrypoint parsing args & routing to daemon or IPC command
+│   │   └── omnipilot.js              # Entrypoint parsing global/subcommand flags across 32 commands
 │   ├── src/
-│   │   ├── config.js                 # Defaults, port/host resolution, paths, env overrides
+│   │   ├── config.js                 # Version, timeouts, limits, ~/.omnipilot/OMNIPILOT_HOME & *_omniC defaults
 │   │   ├── auth/
-│   │   │   └── hmac.js               # Pairing code generator, HMAC-SHA256 challenge/verify, timingSafeEqual
+│   │   │   └── hmac.js               # Single-use XXXX-XXXX codes, HMAC-SHA256 verify, replay/backoff, session tokens
 │   │   ├── ws/
 │   │   │   ├── frames.js             # Pure RFC 6455 frame parser/serializer (text, binary, ping/pong, close)
-│   │   │   └── server.js             # Custom node:http Upgrade WebSocket server + heartbeat + single-device lock
+│   │   │   └── server.js             # Custom node:http WS server (/ and /ws, /health), multi-device router (max 32)
 │   │   ├── ipc/
 │   │   │   ├── framing.js            # Incremental NDJSON socket reader/writer
-│   │   │   ├── server.js             # Local Unix socket (or localhost TCP fallback) IPC inside `serve`
-│   │   │   └── client.js             # One-shot CLI client sending command JSON to running daemon
+│   │   │   ├── server.js             # 0600 Unix socket (or 127.0.0.1 TCP fallback), daemon.json & token auth
+│   │   │   └── client.js             # One-shot CLI IPC client with dead-PID cleanup
 │   │   ├── protocol/
-│   │   │   └── schema.js             # Message types, binary frame headers, validation, error codes
+│   │   │   └── schema.js             # 17 ERROR_CODES, binary frame codec, key/combo parser, payload validators
 │   │   └── commands/
 │   │       ├── helpers.js            # Flag parsing, JSON/point validation, smart URL builder, IPC dispatch
-│   │       ├── serve.js              # Starts WS + IPC server, prints Smart URL, handles signals
+│   │       ├── serve.js              # WS + IPC daemon lifecycle, --daemon spawn, --idle-timeout, signals
 │   │       ├── capture.js            # screenshot, ui-tree, audio
-│   │       ├── input.js              # tap, long-press, swipe, pinch, gesture, gaming inputs, type, key
-│   │       ├── device.js             # launch, open-url, clipboard, device-info, status, stop
+│   │       ├── input.js              # tap, click, move, scroll, swipe, pinch, gesture, gaming, type, key, hotkey
+│   │       ├── device.js             # pair, devices, status, stop, launch, open-url, windows, clipboard, device-info, shell
 │   │       └── files.js              # files ls / read / write / mkdir
 │   └── test/
 │       ├── ws-frames.test.js         # RFC 6455 masking, fragmentation, 16-bit/64-bit lengths, ping/pong
-│       ├── auth.test.js              # HMAC challenge-response, expired code, wrong signature rejection
-│       ├── protocol.test.js          # Binary frame codec + strict command/WS/IPC schema tests
-│       ├── ipc.test.js               # End-to-end daemon <-> IPC <-> mock WS client tests
-│       └── cli-args.test.js          # Flag validation, --json formatting, help output
+│       ├── auth.test.js              # HMAC challenge-response, single-use codes, replay/rate-limit, rotation
+│       ├── protocol.test.js          # Binary frame codec + multi-platform schema & key-combo validation
+│       ├── ipc.test.js               # Multi-device daemon <-> IPC <-> mock WS routing & pairing integration
+│       └── cli-args.test.js          # Flag validation, --target, --json, help output
+├── desktop/
+│   ├── go.mod                        # module github.com/Codeleafly/OmniPilot/desktop, go 1.24, zero require
+│   ├── cmd/
+│   │   └── omnipilot-agent/
+│   │       └── main.go               # Agent flags, p/q terminal kill-switch, global hotkeys, WS lifecycle
+│   └── internal/
+│       ├── protocol/
+│       │   ├── types.go              # Shared DTOs, app version ("1.0.0"), sentinel errors, error codes
+│       │   ├── binary.go             # Binary frame encoder/decoder matching cli/src/protocol/schema.js
+│       │   ├── validator.go          # Strict Go command parameter parsers + key/combo normalization
+│       │   └── *_test.go
+│       ├── auth/
+│       │   ├── hmac.go               # ParseSmartUrl (?code= strip), HMAC-SHA256 signer, agent_device_id UUID
+│       │   └── hmac_test.go
+│       ├── ws/
+│       │   ├── frames.go             # Pure Go RFC 6455 client frame codec (masked client -> server frames)
+│       │   ├── client.go             # Auto-reconnecting WS client, 512 KiB binary chunker, session rotation
+│       │   └── *_test.go
+│       ├── safety/
+│       │   ├── gate.go               # Pause lock, --allow-shell flag, 25s mutex-serialized confirmation gate, logs
+│       │   └── gate_test.go
+│       ├── files/
+│       │   ├── storage.go            # Root-jailed file bridge blocking .. traversal and escaping/dangling symlinks
+│       │   └── storage_test.go
+│       ├── human/
+│       │   ├── motion.go             # Bezier/Catmull-Rom paths, timing jitter, WAV header & PCM16 silence check
+│       │   └── motion_test.go
+│       ├── agent/
+│       │   ├── dispatcher.go         # Command router bridging protocol -> Driver/Gate/Files -> CmdResponse/Binary
+│       │   └── dispatcher_test.go
+│       └── platform/
+│           ├── driver.go             # Cross-platform Driver Go interface
+│           ├── driver_other.go       # Fallback stub for unsupported OS build targets
+│           ├── helpers_unix.go       # Shared Unix path planning, WAV normalization & shell helpers
+│           ├── helpers_darwin.go     # macOS launch, open-url, pbpaste/pbcopy, avfoundation/sox, osascript
+│           ├── driver_windows.go     # Win32 SendInput, InjectTouchInput, GDI PNG, windows list/focus, hotkeys
+│           ├── uia_windows.go        # Windows UI Automation COM walker + EnumChildWindows fallback
+│           ├── audio_windows.go      # WASAPI loopback (`internal`) & waveIn (`mic`) -> 44.1 kHz mono WAV
+│           ├── keys_windows.go       # Windows VK keycode & scan/extended key table
+│           ├── driver_windows_test.go
+│           ├── driver_linux.go       # X11/Wayland input, grim/scrot/import, AT-SPI2 gdbus, parec/pw-record, dialogs
+│           ├── keys_linux.go         # X11 KeySym + ydotool/evdev + wtype key mapping tables
+│           ├── driver_linux_test.go
+│           ├── driver_darwin.go      # CGo macOS Driver + CGWindowList + global CGEventTap hotkeys
+│           ├── driver_darwin_nocgo.go# Fallback stub when built on darwin without CGo
+│           ├── darwin_bridge.h       # C ABI declarations for Quartz / AXUIElement / AudioToolbox bridge
+│           ├── darwin_bridge.c       # Objective-C/C implementation using Apple frameworks
+│           ├── keys_darwin.go        # macOS CGKeyCode & modifier flags (F1..F20) + loopback device parser
+│           └── driver_darwin_test.go
 └── android/
     ├── settings.gradle.kts
     ├── build.gradle.kts
     ├── gradle.properties
     └── app/
-        ├── build.gradle.kts          # Flavors: `github` (all-files) vs `play` (scoped/SAF)
+        ├── build.gradle.kts          # Flavors: `github` (MANAGE_EXTERNAL_STORAGE) vs `play` (SAF only)
         ├── proguard-rules.pro
         └── src/
             ├── main/
             │   ├── AndroidManifest.xml
             │   ├── res/
             │   │   ├── drawable/     # Launcher & notification vector icons
-            │   │   ├── mipmap-anydpi-v26/ # Adaptive icon definitions
-            │   │   ├── values/       # App strings & dark Material theme
+            │   │   ├── mipmap-anydpi-v26/ # Adaptive icons
+            │   │   ├── values/       # App strings & dark Material 3 theme
             │   │   └── xml/
             │   │       ├── accessibility_service_config.xml
+            │   │       ├── ime_method.xml
             │   │       └── network_security_config.xml
-            │   └── java/dev/droidpilot/app/
-            │       ├── MainActivity.kt               # Single-screen Jetpack Compose UI
+            │   └── java/dev/omnipilot/app/
+            │       ├── MainActivity.kt
             │       ├── ui/
             │       │   ├── Theme.kt
-            │       │   ├── HomeScreen.kt             # URL input, Connect, Kill-switch, Permission cards
-            │       │   └── RestrictedSettingsSheet.kt# Android 13+ sideload Accessibility helper
+            │       │   ├── HomeScreen.kt
+            │       │   └── RestrictedSettingsSheet.kt
             │       ├── service/
-            │       │   └── PilotForegroundService.kt # Persistent connection, notification actions, lifecycle
+            │       │   └── PilotForegroundService.kt
             │       ├── protocol/
-            │       │   ├── Messages.kt               # kotlinx.serialization DTOs & BinaryFrameCodec
-            │       │   └── CommandValidator.kt       # Strict inbound command parameter parser
+            │       │   ├── Messages.kt
+            │       │   └── CommandValidator.kt
             │       ├── accessibility/
-            │       │   ├── PilotAccessibilityService.kt # UI dump, coordinates, type/key, API 30+ shot
-            │       │   ├── UiTreeSerializer.kt       # Flattens AccessibilityNodeInfo into indexed JSON
-            │       │   ├── UiNavigator.kt            # Spatial DPAD / TAB focus candidate selector
-            │       │   ├── GestureEngine.kt          # Single-stroke, Bezier/Catmull-Rom, joystick & multi-segment builder
-            │       │   └── ComboEngine.kt            # Choreographed/burst combo planner & pause-aware runner
+            │       │   ├── PilotAccessibilityService.kt
+            │       │   ├── UiTreeSerializer.kt
+            │       │   ├── UiNavigator.kt
+            │       │   ├── GestureEngine.kt
+            │       │   └── ComboEngine.kt
+            │       ├── ime/
+            │       │   ├── KeyCodeMapper.kt
+            │       │   └── OmniPilotImeService.kt
             │       ├── capture/
-            │       │   ├── ScreenCaptureManager.kt   # Hybrid: Accessibility API 30+ primary, MediaProjection fallback
-            │       │   └── InternalAudioRecorder.kt  # Android 10+ AudioPlaybackCapture -> WAV clip
+            │       │   ├── ScreenCaptureManager.kt
+            │       │   └── InternalAudioRecorder.kt
             │       ├── network/
-            │       │   └── PilotWsClient.kt          # OkHttp WebSocket client, auto-reconnect, binary/text router
+            │       │   └── PilotWsClient.kt
             │       ├── security/
-            │       │   ├── HmacAuth.kt               # URL query parser + HMAC-SHA256 nonce signer
-            │       │   └── SafetyGate.kt             # Pause lock + sensitive action confirmation dialog
+            │       │   ├── HmacAuth.kt
+            │       │   └── SafetyGate.kt
             │       └── files/
-            │           └── StorageBridge.kt          # Interface dispatched to flavor implementation
+            │           └── StorageBridge.kt
             ├── github/
-            │   ├── AndroidManifest.xml               # Adds MANAGE_EXTERNAL_STORAGE
-            │   └── java/dev/droidpilot/app/files/FlavorStorageImpl.kt
+            │   ├── AndroidManifest.xml
+            │   └── java/dev/omnipilot/app/files/FlavorStorageImpl.kt
             ├── play/
-            │   ├── AndroidManifest.xml               # No MANAGE_EXTERNAL_STORAGE; SAF DocumentFile only
-            │   └── java/dev/droidpilot/app/files/FlavorStorageImpl.kt
-            └── test/java/dev/droidpilot/app/
+            │   ├── AndroidManifest.xml
+            │   └── java/dev/omnipilot/app/files/FlavorStorageImpl.kt
+            └── test/java/dev/omnipilot/app/
                 ├── CommandValidatorTest.kt
                 ├── GamingInputAndComboTest.kt
                 ├── GestureAndUiTest.kt
                 ├── HmacAuthTest.kt
+                ├── KeyCodeMapperTest.kt
                 ├── ProtocolCodecTest.kt
                 └── SafetyGateTest.kt
 ```
@@ -149,105 +217,119 @@ DroidPilot/
 
 ## 3. Technology Stack — What To Use & What NOT To Use
 
-| Layer | Technology TO USE | Technology NOT To Use (Explicitly Forbidden) | Reason |
+| Layer | Technology TO USE | Technology NOT To Use (Forbidden) | Reason |
 | :--- | :--- | :--- | :--- |
-| **CLI Runtime** | Pure Node.js ESM (`>=20`, `node:*` stdlib only) | `ws`, `express`, `commander`, `yargs`, `axios`, Python, TypeScript compile step | Zero external npm dependencies, instant startup, trivial security audit, works natively in Termux & VPS |
-| **WebSocket Server** | Custom RFC 6455 server on `node:http` + `node:crypto` | Third-party WS libraries | Full control over upgrade auth, binary frames, heartbeat, zero supply-chain bloat |
-| **Daemon <-> CLI IPC** | Unix Domain Socket (`node:net`, fallback `127.0.0.1` TCP if needed) | Launching new WS server per CLI command | Keeps phone APK persistently connected while AI agents invoke stateless one-shot flag commands |
-| **Android Language & UI** | Kotlin + Jetpack Compose (Material 3, single screen) | XML multi-fragment bloat, React Native, Flutter | Native Android Accessibility/MediaProjection APIs integrate cleanly with minimal APK size |
-| **Android WS Client** | OkHttp WebSocket + `kotlinx.coroutines` + `kotlinx.serialization` | Raw `java.net.Socket` reimplementation inside APK | Reliable TLS (`wss://`) handling for VPS reverse proxies, clean ping/pong, automatic reconnect |
-| **Screen & Input Engine** | `AccessibilityService` (`dispatchGesture` + `takeScreenshot` API 30+) + `MediaProjection` fallback | `adb`, Shizuku (`rish`), Root (`su`) | Zero PC/ADB setup required for end users; full multi-touch & coordinate precision |
-| **Internal Audio** | Android 10+ `AudioPlaybackCaptureConfiguration` -> PCM -> WAV | Third-party C++/FFmpeg binaries in APK | Lightweight APK, no native `.so` bloat, clean `.wav` files directly readable by agents/tools |
-| **Android Build System** | GitHub Actions (`ubuntu-latest`, JDK 17, Gradle) via `git` + `gh` | Installing Java, Gradle, or Android SDK in Termux | Respects 1GB/day mobile data limit and avoids freezing mobile devices |
+| **CLI Runtime** | Pure Node.js ESM (`>=20`, `node:*` stdlib only) | `ws`, `express`, `commander`, `yargs`, Python, TS compile step | Zero external npm dependencies, instant startup, Termux & VPS compatible |
+| **WebSocket Server** | Custom RFC 6455 server on `node:http` + `node:crypto` | Third-party WS libraries | Exact control over upgrade auth, binary chunking, multi-device routing |
+| **Daemon <-> CLI IPC** | NDJSON over `0600` Unix domain socket (or `127.0.0.1` TCP fallback) | Starting a new WS server per CLI invocation | Keeps devices persistently connected while AI agents run stateless CLI flags |
+| **Desktop Companion** | Pure Go `1.24` stdlib (`desktop/`): Win32/COM lazy DLLs (Windows), standard OS CLI + AT-SPI2 `gdbus` (Linux), CGo Apple frameworks (macOS) | Third-party Go modules in `go.mod`, Python scripts | Zero `require` supply-chain surface; native OS fidelity across all 3 desktop OSes |
+| **Android App UI & Net** | Kotlin + Jetpack Compose Material 3 (single screen), OkHttp WS, coroutines, `kotlinx.serialization` | Multi-fragment XML bloat, raw `Socket` WS in APK, React Native / Flutter | Clean TLS `wss://` handling, auto-reconnect, small native footprint |
+| **Android Automation** | `AccessibilityService` (`dispatchGesture`, `takeScreenshot` API 30+), optional `OmniPilotImeService` (`InputMethodService`), `MediaProjection` + `AudioPlaybackCapture` | `adb`, Shizuku (`rish`), Root (`su`) | Zero PC/ADB setup; full multi-touch gestures plus hardware-equivalent IME key combos |
+| **CI / Release Builds** | GitHub Actions (`ci.yml`, `release.yml`) for Android & native Win/Linux/macOS; local offline Node/Go checks in Termux | Installing JDK/Gradle/Android SDK in Termux | Respects 1GB/day mobile data cap while keeping full matrix verification in CI |
 
 ---
 
-## 4. Authentication, Transport & VPS Support
+## 4. Authentication, Transport, Pairing & Multi-Device Routing
 
 ### 4.1 Smart Single URL Format
-When starting the server:
-- **Localhost (Default):** `droidc serve` binds to `127.0.0.1:8765` and outputs:
+- **Localhost (Default):** `omnic serve` binds to `127.0.0.1:8765` and prints:
   ```text
   ws://127.0.0.1:8765/?code=K9M4-P2X7
   ```
-- **VPS / Public Domain (Behind TLS Reverse Proxy like Caddy/Nginx):**
-  `droidc serve --host 127.0.0.1 --port 8765 --public-url wss://pilot.yourdomain.com`
-  Outputs:
-  ```text
-  wss://pilot.yourdomain.com/?code=K9M4-P2X7
-  ```
-- **Direct VPS IP (Testing without domain TLS):**
-  `droidc serve --host 0.0.0.0 --port 8765 --public-url ws://<VPS_IP>:8765`
-  *(Note: `network_security_config.xml` permits cleartext so user-entered `ws://` works, while `PilotWsClient` blocks `ws://` at runtime unless the user explicitly enables the on-screen **"Allow insecure ws:// (VPS IP / local testing)"** checkbox; `wss://` is strongly recommended in UI & docs!)*
+- **VPS / Public Domain (Behind TLS Reverse Proxy):**
+  `omnic serve --host 127.0.0.1 --port 8765 --public-url wss://pilot.yourdomain.com`
+  prints `wss://pilot.yourdomain.com/?code=K9M4-P2X7`.
+- **Direct VPS IP (`ws://` testing):**
+  `omnic serve --host 0.0.0.0 --port 8765 --public-url ws://<VPS_IP>:8765`
+  Both Android (`Allow insecure ws://` checkbox) and `omnipilot-agent` (`--allow-insecure-ws`) reject plaintext `ws://` by default unless explicitly opted in.
 
-### 4.2 Zero-Plaintext-Reuse HMAC Challenge-Response Flow
-Even if the user pastes one single URL in the app (`?code=...`), the raw pairing code is **never sent over the wire after parsing** and expires immediately once used:
+### 4.2 Zero-Plaintext-Reuse HMAC Challenge-Response & Pairing
+Even though one smart URL contains `?code=XXXX-XXXX`, the pairing code never crosses the wire as a header or query parameter:
+1. **URL Parse (Client):** Both Android (`HmacAuth.parseConnectUrl`) and Desktop (`auth.ParseSmartUrl`) extract `code`, delete `?code=` from the upgrade URL, and normalize empty or `/` paths to `/ws`.
+2. **WS Upgrade:** Client connects to `/ws` (server accepts `/` and `/ws`; `GET /health` returns `{ ok: true, service: "omnipilot", connected, deviceCount }`).
+3. **Challenge (`Server -> Client`):** Immediately upon upgrade, server generates `nonce = 32 random hex bytes` and sends `{ "type": "auth_challenge", "nonce": "<hex>", "serverTs": <unix_sec> }`. Authentication must finish within `5s` (`AUTH_TIMEOUT_MS`), and `serverTs` drift must stay within `15s` (`maxChallengeAgeSec`).
+4. **Proof (`Client -> Server`):** Client computes `HMAC_SHA256(secret, "${nonce}:${deviceId}:${serverTs}")` and sends `auth_response`:
+   `{ "type": "auth_response", "deviceId", "deviceName", "platform", "sdkInt?", "osVersion?", "arch?", "appVersion", "capabilities", "hmac" }`.
+5. **Verify & Session Token Rotation (`Server -> Client`):**
+   - Server checks `crypto.timingSafeEqual`, rejects replayed nonces (tracking the last `2048` nonces), and applies exponential rate-limit backoff up to `30s` after `>= 3` failed attempts.
+   - Server checks optional `platform` against `SUPPORTED_PLATFORMS = {'android', 'windows', 'linux', 'macos'}`. *(Implementation note: `WindowsDriver.Platform()` returns `"windows"`, `LinuxDriver.Platform()` returns `"linux"`, and Android sends `"android"`, whereas `DarwinDriver.Platform()` and `DarwinNoCgoDriver.Platform()` currently return `"darwin"`, which is not yet aliased to `"macos"` in `cli/src/protocol/schema.js`.)*
+   - On pairing-code success: server deletes the used `XXXX-XXXX` code immediately, generates a 256-bit random `sessionToken`, stores `sessionSecret = SHA256(sessionToken)` per `deviceId`, and replies `{ "type": "auth_ok", "sessionToken": "<hex>" }`.
+   - On reconnect: client signs new server nonces with `SHA256(sessionToken)` without needing a new pairing code.
+   - Additional devices: run `omnic pair` (IPC `daemon.pair`) to add another single-use `XXXX-XXXX` code while `serve` stays running.
 
-1. **URL Parse (Client):** APK parses `baseUrl` (stripping `?code=` from the HTTP upgrade URL and normalizing empty or `/` paths to `/ws`) and keeps `pairingSecret` in memory.
-2. **WS Upgrade:** APK connects to `wss://pilot.yourdomain.com/ws` (or `ws://127.0.0.1:8765/ws`).
-3. **Challenge (Server -> Client):** Immediately on socket open (before accepting any commands), server generates `nonce = crypto.randomBytes(32).toString("hex")` and sends:
-   `{ "type": "auth_challenge", "nonce": "<hex>", "serverTs": 1795800000 }`
-4. **Proof (Client -> Server):** APK computes `hmac = HMAC_SHA256(pairingSecret_or_sessionSecret, nonce + ":" + deviceId + ":" + serverTs)` and sends:
-   `{ "type": "auth_response", "deviceId": "<uuid>", "deviceName": "Pixel...", "sdkInt": 35, "appVersion": "0.1.0", "hmac": "<hex>" }`
-5. **Verify & Upgrade (Server -> Client):**
-   - Server checks `crypto.timingSafeEqual(expectedHmac, receivedHmac)`.
-   - On first pairing: invalidates single-use `code`, generates a strong 256-bit `sessionToken`, stores `sessionSecret = SHA256(sessionToken)` in memory, and returns `{ "type": "auth_ok", "sessionToken": "<hex>" }`.
-   - On reconnect (if VPS connection drops temporarily): APK reconnects using `sessionToken` via the same HMAC challenge-response — **no re-typing URL needed!**
-   - Invalid auth or >5s challenge timeout -> immediate `4001` WebSocket close + rate-limit backoff.
+### 4.3 Multi-Device Capacity & `--target` Resolution
+- `PilotWsServer` supports up to `maxDevices = 32` concurrent authenticated sessions (returning `ERR_DEVICE_BUSY` / close `4003` only when the limit is full; replacing a reconnecting `deviceId` closes the previous socket cleanly).
+- `#resolveTargetSession(target)` resolves commands deterministically:
+  - No live device -> `ERR_DEVICE_OFFLINE`.
+  - No `--target` passed and `1` device connected -> auto-routes to that device.
+  - No `--target` passed and `> 1` devices connected -> `ERR_AMBIGUOUS_TARGET` listing connected devices.
+  - With `--target <dev>`:
+    1. Exact `deviceId` match
+    2. Unique exact `platform` match (case-insensitive)
+    3. Unique `deviceId` prefix or case-insensitive `deviceName` substring match
+    - Multiple matches at step 2 or 3 -> `ERR_AMBIGUOUS_TARGET`; zero matches -> `ERR_TARGET_NOT_FOUND`.
 
 ---
 
-## 5. CLI Design (`cli/` — `droidpilot` / `droidc`)
+## 5. CLI Design (`cli/` — `omnipilot` / `omnic`)
 
-### 5.1 Daemon + Local IPC Lifecycle
-- `droidpilot serve` (alias `droidc serve`):
-  - Flags: `--host <ip>` (default `127.0.0.1`), `--port <num>` (default `8765`), `--public-url <url>`, `--out-dir <path>` (default `./screenshots_droidC`, recorded in daemon metadata; `screenshot`/`ui-tree` default to `./screenshots_droidC` in the caller's CWD), `--daemon` (detach), `--idle-timeout <sec>` (default `0`), `--json`.
-  - Creates runtime state in `~/.droidpilot/daemon.json` (overridable via `DROIDPILOT_HOME`) containing `{ pid, ipcSocketPath, ipcTcpPort, ipcToken, wsHost, wsPort, publicUrl, outDir, startedAt, connectedDevice }`.
-  - IPC Unix domain socket (falling back to `127.0.0.1` ephemeral TCP if Unix socket creation is blocked) enforces a per-run random `ipcToken` so only the local user running the CLI can issue commands to the daemon.
-- `droidc status [--json]` — Reports daemon status, connected phone model, Android SDK, latency, and active device status.
-- `droidc stop [--json]` — Gracefully closes WebSocket + IPC server.
+### 5.1 Daemon & Local IPC Lifecycle
+- `omnipilot serve` (`omnic serve`):
+  - Flags: `--host <ip>` (`127.0.0.1`), `--port <num>` (`8765`), `--public-url <url>`, `--out-dir <path>` (`./screenshots_omniC`), `--daemon` (detached child with `daemon.log`), `--idle-timeout <sec>` (`0`..`86400`), `--json`, `-h/--help`.
+  - Persists `~/.omnipilot/daemon.json` (`0600`, path override via `OMNIPILOT_HOME`): `{ pid, ipcSocketPath, ipcTcpPort, ipcToken, wsHost, wsPort, publicUrl, outDir, startedAt, connectedDevice, connectedDevices }`.
+  - Creates a `0600` Unix domain socket at `~/.omnipilot/ipc.sock` (switching to `${os.tmpdir()}/op-<sha256_12>.sock` if path length exceeds `96` bytes, or ephemeral `127.0.0.1` TCP if Unix sockets fail). All IPC requests require constant-time verification of `ipcToken`.
+  - IPC control actions: `daemon.status`, `daemon.devices`, `daemon.pair`, `daemon.stop`.
 
-### 5.2 Complete CLI Command & Flag Reference
+### 5.2 Complete CLI Command Reference (32 Commands)
 
-All action commands support `--json` (structured stdout for AI agents) and `--timeout <ms>` (default `15000`; `files read`/`write` default to `30000`, `audio` scales with `--duration`, and long input actions auto-scale above `15000`).
+Global flags supported across action commands: `--target <id|platform|name>`, `--timeout <ms>` (default `15000`; `30000` for `files read`, `files write`, and `shell`; auto-scales above `15000` for `audio` and long gestures), `--json`, `-v/--version`, `-h/--help`.
 
-| Command | Flags & Arguments | Behavior & Output |
+| Command | Key Flags & Arguments | Behavior |
 | :--- | :--- | :--- |
-| **`screenshot`** | `[--out-dir ./screenshots_droidC] [--name <prefix>] [--no-ui] [--method auto\|accessibility\|projection]` | Captures PNG screenshot + paired UI hierarchy JSON; writes `<dir>/<name>.png` and `<dir>/<name>.json`. Prints paths cleanly (or JSON with `screenshot_path`, `ui_json_path`, `element_count`, `screen`, `active_package`, `capture_method`, `bytes`). |
-| **`ui-tree`** | `[--out-dir ...] [--name <prefix>] [--stdout] [--include-all]` | Fast UI hierarchy dump (without PNG) with exact bounding boxes & centers. |
-| **`tap`** | `--x <int> --y <int> [--duration 50] [--human] [--jitter <px>]` | Single-finger tap at pixel coordinates with optional human jitter/duration variance. |
-| **`long-press`** | `--x <int> --y <int> [--duration 600] [--human] [--jitter <px>]` | Convenience wrapper for long press at `(x, y)`. |
-| **`swipe`** | `--x1 <int> --y1 <int> --x2 <int> --y2 <int> [--duration 300] [--human] [--curve <int>] [--jitter <px>]` | Smooth straight or curved quadratic Bezier swipe stroke. |
-| **`pinch`** | `--x <int> --y <int> --scale <float> [--spread 250] [--duration 350]` | **2-finger multi-touch zoom**: `scale > 1.0` pinches out (zoom in); `scale < 1.0` pinches in (zoom out) centered at `(x, y)`. |
-| **`gesture`** | `(--strokes '<json>' \| --segments '<json>') [--smooth]` | Arbitrary multi-finger multi-stroke or chained multi-segment gesture JSON (supports `smooth`, `willContinue`, `continuesFrom`). |
-| **`multi-tap`** | `(--points '[[x,y],...]' \| --point x,y ...) [--duration 50] [--stagger-ms 0] [--human] [--jitter <px>]` | Simultaneous 2..10 finger taps in a single `GestureDescription`. |
-| **`joystick`** | `--x <int> --y <int> (--angle <deg> --distance <px> \| --dx <int> --dy <int> \| --waypoints '[[x,y],...]') [--move-ms 120] [--hold-ms 500] [--buttons '<json>'] [--human] [--jitter <px>]` | Virtual thumbstick move + directional hold chained with concurrent action buttons (`0`=right, `90`=up). |
-| **`two-finger-swipe`** | `--x1 <int> --y1 <int> --x2 <int> --y2 <int> [--spacing 140] [--duration 350] [--human] [--jitter <px>]` | Parallel 2-finger swipe for camera, map, or system gestures. |
-| **`rotate`** | `--x <int> --y <int> --angle <deg> [--radius 200] [--start-angle 0] [--duration 400] [--human]` | 2-finger simultaneous rotational arc around `(x, y)`. |
-| **`combo`** | `(--steps '<json>' \| --x <int> --y <int> --count <1..50> [--interval-ms 40] [--duration-ms 30] [--jitter <px>] [--human])` | High-speed on-device burst or choreographed sequence (`tap`, `swipe`, `multi_tap`, `wait`, `key`, `joystick`; max 50 steps, 60s cap, instant pause abort). |
-| **`rapid-tap`** | `--x <int> --y <int> [--count 5] [--interval-ms 40] [--duration-ms 30] [--jitter <px>] [--human]` | Burst tap shorthand backed by `combo` (`--count` defaults to `5`). |
-| **`type`** | `--text "<string>" [--clear] [--submit] [--mode auto\|paste\|step] [--delay-ms <ms>]` | Types text into focused Accessibility node (`SET_TEXT`, clipboard `PASTE`, or incremental `step` mode) with reliable clear/submit. |
-| **`key`** | `--key HOME\|BACK\|RECENTS\|NOTIFICATIONS\|QUICK_SETTINGS\|POWER_DIALOG\|ENTER\|LOCK_SCREEN\|TAKE_SCREENSHOT\|DPAD_*\|TAB\|ESCAPE` | Triggers `AccessibilityService.performGlobalAction(...)`, IME enter, or node focus traversal. |
-| **`launch`** | `--package <pkg>` or `--component <pkg/act>` | Launches installed app via Android `PackageManager.getLaunchIntentForPackage` or explicit `ComponentName`. |
-| **`open-url`** | `--url "<https://...>"` | Fires `Intent.ACTION_VIEW` on the device. |
-| **`audio`** | `[--duration <1..60>] [--source internal\|mic] [--out-dir ./audio_droidC] [--name <prefix>]` | Records WAV clip (default `5s` `internal`) using `AudioPlaybackCapture` (Android 10+) or mic fallback and saves `.wav` locally. |
-| **`files ls`** | `[--path "<dir>"]` | Lists directory entries (name, size, isDir, modifiedAt). |
-| **`files read`** | `--path "<file>" [--out <local_path>] [--out-dir ./files_droidC]` | Streams file bytes from phone to local workspace. |
-| **`files write`** | `--in <local_file> --path "<remote_file>"` | Uploads file to granted device storage (gated if Confirm Sensitive Actions is ON). |
-| **`files mkdir`** | `--path "<dir>"` | Creates directory in granted device storage. |
-| **`clipboard`** | `get` or `set --text "..."` | Reads or sets device clipboard (note: Android 10+ requires foreground/accessibility focus for background clipboard read). |
-| **`device-info`** | `[--json]` | Returns model, Android SDK, screen `width x height`, density, battery %, active app package, and permission states. |
+| **`serve`** | `[--host 127.0.0.1] [--port 8765] [--public-url <url>] [--out-dir ./screenshots_omniC] [--daemon] [--idle-timeout <sec>]` | Starts multi-device WS + IPC daemon and prints initial smart URL |
+| **`pair`** | `[--timeout <ms>] [--json]` | Issues a new single-use pairing code & connect URL via IPC `daemon.pair` |
+| **`devices`** | `[--timeout <ms>] [--json]` | Lists all connected Android/Windows/Linux/macOS devices and latencies |
+| **`status`** | `[--timeout <ms>] [--json]` | Reports daemon PID, WS host/port, pairing state, and connected devices |
+| **`stop`** | `[--timeout <ms>] [--json]` | Gracefully closes WS server, IPC socket, and `daemon.json` |
+| **`screenshot`** | `[--out-dir ./screenshots_omniC] [--name <prefix>] [--no-ui] [--method auto\|accessibility\|projection\|desktop]` | Captures PNG + paired UI coordinate JSON (`activePackage` & `activeWindow`) |
+| **`ui-tree`** | `[--out-dir ./screenshots_omniC] [--name <prefix>] [--stdout] [--include-all]` | Dumps Accessibility / UIA / AT-SPI2 / AX tree without image capture |
+| **`audio`** | `[--duration 1..60] [--source internal\|mic] [--out-dir ./audio_omniC] [--name <prefix>]` | Records 44.1 kHz mono PCM16 WAV clip (512 KiB WS chunks) |
+| **`tap`** | `--x <int> --y <int> [--duration 50] [--human] [--jitter 0..200]` | Single tap / primary click with optional human variance |
+| **`click`** | `--x <int> --y <int> [--button left\|right\|middle] [--clicks 1..5] [--duration 50] [--human] [--jitter 0..200]` | Desktop multi-button click; maps to tap (`>=600ms` long-press for right) on Android |
+| **`move`** | `(--x <int> --y <int> \| --waypoints '<json>') [--duration 250] [--curve -2000..2000] [--human] [--jitter 0..200]` | Desktop smooth Bezier/Catmull-Rom pointer move; Android `ACTION_ACCESSIBILITY_FOCUS` at coordinates |
+| **`scroll`** | `[--x --y] (--direction up\|down\|left\|right [--amount 1..100] \| --dx -100..100 --dy -100..100) [--duration 200] [--human]` | Desktop mouse wheel/horizontal scroll; Android center/target swipe |
+| **`long-press`** | `--x <int> --y <int> [--duration 600] [--human] [--jitter 0..200]` | Sustained press at `(x, y)` |
+| **`swipe`** | `--x1 --y1 --x2 --y2 [--duration 300] [--human] [--curve -2000..2000] [--jitter 0..200]` | Straight or quadratic Bezier swipe / drag |
+| **`pinch`** | `--x --y --scale 0.05..20 [--spread 250] [--duration 350]` | 2-finger zoom on Android / Win32 touch; `Ctrl+Wheel` zoom fallback on Desktop |
+| **`gesture`** | `(--strokes '<json>' \| --segments '<json>') [--smooth]` | Up to 10 concurrent strokes / 20 segments on Android; primary drag on Desktop |
+| **`multi-tap`** | `(--points '<json>' \| --point x,y ...) [--duration 50] [--stagger-ms 0] [--human] [--jitter 0..200]` | Simultaneous 2..10 taps (Android + Win32 touch); sequential clicks on fallback Desktop |
+| **`joystick`** | `--x --y (--angle --distance \| --dx --dy \| --waypoints) [--move-ms 120] [--hold-ms 500] [--buttons '<json>'] [--human] [--jitter 0..200]` | Thumbstick drag+hold (`0`=right, `90`=up) + concurrent buttons (Android) |
+| **`two-finger-swipe`** | `--x1 --y1 --x2 --y2 [--spacing 140] [--duration 350] [--human] [--jitter 0..200]` | Parallel 2-finger swipe on Android; primary drag on Desktop |
+| **`rotate`** | `--x --y --angle -720..720 [--radius 200] [--start-angle 0] [--duration 400] [--human]` | Simultaneous 2-finger arc on Android; primary circular drag on Desktop |
+| **`combo`** | `(--steps '<json>' \| --x --y --count 1..50 [--interval-ms 40] [--duration-ms 30] [--jitter] [--human])` | Sequence (`tap`, `click`, `move`, `scroll`, `swipe`, `multi_tap`, `wait`, `key`, `joystick`) or burst (max 50 steps, 60s cap) |
+| **`rapid-tap`** | `--x --y [--count 5] [--interval-ms 40] [--duration-ms 30] [--jitter 0..200] [--human]` | Burst tap shorthand backed by `combo` |
+| **`type`** | `--text "<string>" [--clear] [--submit] [--mode auto\|paste\|step] [--delay-ms 0..2000]` | Text input via IME/Accessibility (Android) or native typing/clipboard paste (Desktop) |
+| **`key`** | `--key <KEY\|MOD+KEY> [--action press\|down\|up] [--repeat 1..50] [--human]` | Single key or up to 5-key combo (`CTRL`, `ALT`, `SHIFT`, `META`, `F1..F24`, media, nav) |
+| **`hotkey`** | `--keys <MOD+KEY> [--action press\|down\|up] [--repeat 1..50] [--human]` | Alias frontend dispatching `key` command |
+| **`launch`** | `(--package <pkg> \| --component <pkg/act> \| --app <name_or_path>) [--args '<json>']` | Starts Android activity/package or desktop app/executable |
+| **`open-url`** | `--url "<https://...>"` | Opens URL with OS default handler |
+| **`windows`** | `list` or `focus (--id <id> \| --title "<substr>" \| --pid <int>)` | Desktop-only window enumeration & focus (`ERR_UNSUPPORTED` on Android) |
+| **`clipboard`** | `<get\|set> [--text "<string>"]` | Reads or sets OS clipboard |
+| **`device-info`** | `[--target <dev>] [--json]` | Returns OS/SDK/arch/display, battery, active app/window, permissions, capabilities |
+| **`files`** | `ls [--path]`, `read --path [--out \| --out-dir ./files_omniC]`, `write --in --path`, `mkdir --path` | Remote storage listing & binary transfer |
+| **`shell`** | `--cmd "<command>" [--cwd "<dir>"] [--shell <name>]` | Desktop-only gated command execution (`ERR_UNSUPPORTED` on Android) |
 
-### 5.3 Paired UI Element JSON Schema (`./screenshots_droidC/shot_<ts>.json`)
+### 5.3 Paired UI Element JSON Schema (`./screenshots_omniC/shot_<ts>.json`)
 
 ```json
 {
-  "timestamp": "2026-11-27T18:05:01.420Z",
+  "timestamp": "2026-11-28T18:05:01.420Z",
   "screen": { "width": 1080, "height": 2400, "densityDpi": 420, "rotation": 0 },
   "activePackage": "com.android.settings",
-  "screenshotFile": "shot_20261127_180501_001.png",
+  "activeWindow": null,
+  "screenshotFile": "shot_20261128_180501_001.png",
   "captureMethod": "accessibility",
-  "elementCount": 24,
+  "elementCount": 1,
   "elements": [
     {
       "index": 0,
@@ -272,145 +354,167 @@ All action commands support `--json` (structured stdout for AI agents) and `--ti
 
 ---
 
-## 6. WebSocket Wire Protocol (Zero-Bloat Binary + JSON)
+## 6. Desktop Go Companion Agent (`desktop/` — `omnipilot-agent`)
 
-To keep large PNG screenshots and WAV audio clips fast without inflating JSON payloads by +33% base64 overhead:
-- **Text Frames (`0x1`)**: UTF-8 JSON control messages, requests, UI trees, and small responses.
-- **Binary Frames (`0x2`)**: Large payloads (`screenshot.png`, `audio.wav`, `files.read`/`files.write`) using a compact header:
-  - `[4-byte uint32 BE metadataLength][UTF-8 JSON metadata { id, kind, mime, chunkIndex, totalChunks, sha256 }][raw payload bytes]`
+### 6.1 Flags, State & Safety Controls
+- **CLI flags (`cmd/omnipilot-agent/main.go`):**
+  - `--url <url>` (or positional arg): Smart connect URL from `serve` or `pair`
+  - `--allow-insecure-ws` (default `false`): Explicitly permits `ws://` transport
+  - `--allow-shell` (default `false`): Enables `shell` command execution
+  - `--confirm-sensitive` (default `true`): Prompts via native OS dialog (`25s` timeout, mutex-serialized) before `files.write` and `shell`
+  - `--include-all` (default `false`): Includes non-interactive UI tree container nodes
+  - `--root-dir <path>` (default user home): Jail directory for `files` subcommands
+  - `--name <name>` (default system hostname): Device display name
+  - `--state-dir <path>` (default `~/.omnipilot`): Persists `agent_device_id` UUID (`0600`)
+  - `--version`: Prints `omnipilot-agent v1.0.0 (<platform>)` and exits
+- **Kill-Switch & Gating (`internal/safety/gate.go`, `internal/agent/dispatcher.go`):**
+  - Terminal input listener on all OSes: `'p'`/`"pause"` toggles Pause/Resume; `'q'`/`"quit"`/`"exit"` or `SIGINT`/`SIGTERM` disconnects and exits.
+  - Global OS hotkeys (`Ctrl+Alt+P` Pause/Resume, `Ctrl+Alt+Q` Disconnect) run on Windows (`RegisterHotKey`) and macOS (`CGEventTap`); Linux uses terminal + `SIGINT`/`SIGTERM`.
+  - When paused, every command except `device_info` returns `ERR_PAUSED_BY_USER`.
+  - When `--allow-shell` is false (default) or user declines dialog, `shell` returns `ERR_USER_DENIED`.
+  - `internal/files/storage.go` jails all paths under `--root-dir`, resolving existing segments and parent symlinks to block `..` traversal and escaping or dangling symlinks (`ERR_STORAGE_PERMISSION` / `ERR_INVALID_PAYLOAD`).
 
-### Standard Error Codes
-- `ERR_AUTH_FAILED` — Challenge verification failed, expired pairing code, or invalid IPC token.
-- `ERR_DEVICE_OFFLINE` — No APK currently connected to `serve`.
-- `ERR_DEVICE_BUSY` — Another Android device is already actively connected to `serve`.
-- `ERR_PAUSED_BY_USER` — User paused remote control via APK UI or notification kill-switch.
-- `ERR_USER_DENIED` — User rejected action at APK's sensitive-action confirmation prompt.
-- `ERR_ACCESSIBILITY_DISABLED` — Accessibility service not enabled on phone.
-- `ERR_MEDIA_PROJECTION_REQUIRED` — Screen/audio capture requested on `< API 30` or internal audio without active MediaProjection grant.
-- `ERR_AUDIO_BLOCKED_BY_APP` — Target app disallows `AudioPlaybackCapture`, microphone/audio init failed, or `RECORD_AUDIO` permission missing.
-- `ERR_STORAGE_PERMISSION` — Storage/SAF folder grant missing for requested path.
-- `ERR_INVALID_PAYLOAD` — Invalid CLI flags, malformed JSON/binary frame, or schema validation failure.
-- `ERR_UNKNOWN_COMMAND` — Unrecognized CLI or device protocol command.
+### 6.2 Platform Driver Implementations
+
+| Capability | Windows (`driver_windows.go`) | Linux (`driver_linux.go`) | macOS (`driver_darwin.go` + `darwin_bridge.c`) |
+| :--- | :--- | :--- | :--- |
+| **Screen Capture** | Per-Monitor DPI v2 GDI `BitBlt` -> Go PNG | Wayland (`grim`, `gnome-screenshot`, `spectacle`); X11 (`scrot`, `import`, `maim`, `gnome-screenshot`, `spectacle`) | `/usr/sbin/screencapture -x -t png` (`CGDisplayBounds` screen info) |
+| **UI Tree** | COM UI Automation (`uia_windows.go`) + `EnumChildWindows` fallback | AT-SPI2 via `gdbus`, Sway (`swaymsg`), Hyprland (`hyprctl`), X11 (`xwininfo`/`wmctrl`) | `AXUIElement` tree walker via CGo bridge |
+| **Mouse & Touch** | `SendInput` mouse + `InjectTouchInput` (`Pinch`, `MultiTap`) with `Ctrl+Wheel` fallback | X11 (`xdotool`) / Wayland (`ydotool`, `wtype`); `Ctrl+ScrollWheel` pinch | Quartz `CGEvent` cursor, clicks, scroll wheel (`Ctrl+Scroll` pinch) |
+| **Keyboard** | `SendInput` virtual keys + Unicode UTF-16 `KEYEVENTF_UNICODE`, scan/extended flags | X11 `xdotool` / Wayland `wtype` & `ydotool` keycodes; paste via clipboard tools | `CGEventKeyboardSetUnicodeString` + `CGEventCreateKeyboardEvent` (`F1..F20`) |
+| **Windows** | `EnumWindows` / `SetForegroundWindow` + `AttachThreadInput` | `wmctrl` / `xdotool` (X11); `swaymsg` / `hyprctl` (Wayland) | `CGWindowListCopyWindowInfo` + `AXUIElement` / `osascript` / `open -a` |
+| **Audio WAV** | WASAPI loopback (`internal`) & `waveIn` (`mic`) -> 44.1 kHz mono WAV | `pactl` monitor + `parec` / `pw-record` / `ffmpeg` (`internal`); `arecord` too for `mic` | CoreAudio `AudioQueue` (`mic`), `ffmpeg`/`sox` fallback; `avfoundation` virtual loopback (BlackHole/Soundflower/Loopback) + `ffmpeg` for `internal` |
+| **Clipboard** | Win32 `CF_UNICODETEXT` (`OpenClipboard`/`GetClipboardData`/`SetClipboardData`) | `wl-copy`/`wl-paste` (Wayland), `xclip`/`xsel` (X11) | `pbpaste` / `pbcopy` |
+| **Shell Default** | `powershell.exe` (or `cmd.exe` via `--shell cmd`) | `sh` | `zsh` |
+| **Dialogs** | `MessageBoxW` (`MB_YESNO \| MB_TOPMOST`) | `zenity` / `kdialog` / `yad` | `osascript` `display dialog` |
+
+---
+
+## 7. WebSocket Wire Protocol & Error Codes
+
+### 7.1 Framing & Limits
+- **Text Frames (`0x1`):** UTF-8 JSON control messages across 9 `WS_MESSAGE_TYPES`: `auth_challenge`, `auth_response`, `auth_ok`, `auth_error`, `cmd_request`, `cmd_response`, `device_status`, `ping`, `pong`.
+- **Binary Frames (`0x2`):** Large payloads (`screenshot`, `audio`, `file_download`, `file_upload`) encoded as:
+  `[4-byte uint32 BE metaLength][UTF-8 JSON { id, kind, mime, chunkIndex, totalChunks, sha256 }][raw bytes]`
+  chunked at `512 KiB` (`BINARY_CHUNK_SIZE`) with `64 MiB` max frame payload (`MAX_WS_PAYLOAD_BYTES`) and end-to-end SHA-256 verification.
+- **Heartbeat:** `20s` server ping interval (`HEARTBEAT_INTERVAL_MS`), `45s` timeout (`HEARTBEAT_TIMEOUT_MS`).
+
+### 7.2 Standard Error Codes (17 Total)
+- `ERR_AUTH_FAILED` — Challenge verification failed, pairing code expired/used, or invalid IPC token.
+- `ERR_DEVICE_OFFLINE` — No authenticated device currently connected to `serve`.
+- `ERR_DEVICE_BUSY` — Server reached maximum concurrent devices (`32`).
+- `ERR_TARGET_NOT_FOUND` — `--target` did not match any connected device.
+- `ERR_AMBIGUOUS_TARGET` — Multiple connected devices active without `--target`, or `--target` matched multiple devices.
+- `ERR_PAUSED_BY_USER` — User paused control via Android notification/UI or Desktop `p` / global hotkey.
+- `ERR_USER_DENIED` — User declined confirmation prompt, or `shell` called while `--allow-shell` is disabled.
+- `ERR_ACCESSIBILITY_DISABLED` — Android Accessibility service disabled when required.
+- `ERR_MEDIA_PROJECTION_REQUIRED` — Android `< API 30` screenshot, `--method projection`, or internal audio without active `MediaProjection` grant.
+- `ERR_AUDIO_BLOCKED_BY_APP` — Audio capture unavailable or target app disallows capture (or OS permission missing).
+- `ERR_STORAGE_PERMISSION` — Storage grant missing (Android) or path violates `--root-dir` jail (Desktop).
+- `ERR_INVALID_PAYLOAD` — Malformed CLI flags, schema error, symlink traversal, or Android receiving `--method desktop`.
+- `ERR_UNKNOWN_COMMAND` — Unrecognized protocol/IPC command name.
+- `ERR_UNSUPPORTED` — Operation unsupported on target OS/platform (e.g., Android `windows` or `shell`, key/combo unavailable without IME, or missing desktop tool/CGo support).
 - `ERR_TIMEOUT` — WebSocket or IPC command exceeded `--timeout`.
-- `ERR_DAEMON_NOT_RUNNING` — Local `droidpilot serve` daemon is not running or unreachable.
-- `ERR_INTERNAL` — Unexpected internal or runtime failure.
+- `ERR_DAEMON_NOT_RUNNING` — Local `omnipilot serve` daemon not running or unreachable.
+- `ERR_INTERNAL` — Unexpected runtime error.
 
 ---
 
-## 7. Android App Core Modules (`android/`)
+## 8. Android Companion App (`android/` — `dev.omnipilot.app`)
 
-### 7.1 `PilotAccessibilityService` & `GestureEngine`
-- Configured via `accessibility_service_config.xml`:
-  - `android:canRetrieveWindowContent="true"`
-  - `android:canPerformGestures="true"`
-  - `android:canTakeScreenshot="true"` (API 30+)
-  - `android:accessibilityFlags="flagDefault|flagReportViewIds|flagRetrieveInteractiveWindows"`
-- **Multi-touch & Zoom (`GestureEngine.kt`)**:
-  - Uses `GestureDescription.Builder().addStroke(StrokeDescription(...))`.
-  - `pinch(x, y, scale, spread, duration)`: builds **two simultaneous `StrokeDescription` paths** moving symmetrically outward (`scale > 1.0`) or inward (`scale < 1.0`) along a diagonal vector around `(x, y)`, clamped safely inside screen bounds `[0..width-1, 0..height-1]`.
-  - `customGesture(strokes)` / `customGestureSegments(segments)`: supports up to 10 concurrent pointers with `startMs` offsets, `smooth` Catmull-Rom curves, and `willContinue`/`continuesFrom` chained segments (up to 20 segments, 60s cap).
-- **Hybrid Screenshot Strategy (`ScreenCaptureManager.kt`)**:
-  - Android 11+ (`Build.VERSION_CODES.R`): calls `AccessibilityService.takeScreenshot(Display.DEFAULT_DISPLAY, executor, callback)` -> HardwareBuffer -> `Bitmap` -> PNG bytes (zero permission dialog popups on reconnect!).
-  - Android < 11 or `--method projection`: uses active `MediaProjection` + `VirtualDisplay` + `ImageReader`.
+### 8.1 `PilotAccessibilityService`, Gestures & Cross-Platform Action Mappings
+- Declared in `accessibility_service_config.xml` with `canRetrieveWindowContent="true"`, `canPerformGestures="true"`, `canTakeScreenshot="true"` (API 30+), `flagDefault|flagReportViewIds|flagRetrieveInteractiveWindows`.
+- **`GestureEngine.kt` & `ComboEngine.kt`:**
+  - `pinch`: 2 diagonal symmetric `StrokeDescription` paths around `(x, y)` clamped to screen bounds.
+  - `gesture`: up to 10 concurrent strokes, 20 chained `willContinue`/`continuesFrom` segments, optional Catmull-Rom `--smooth` (60s cap).
+  - `combo` / `rapid-tap`: burst or sequenced steps (`tap`, `click`, `move`, `scroll`, `swipe`, `multi_tap`, `wait`, `key`, `joystick`; max 50 steps, 60s cap, instant pause abort).
+- **Cross-platform pointer & OS command parity:**
+  - `click`: `button=left|middle` dispatches tap; `button=right` dispatches `max(durationMs, 600ms)` long-press.
+  - `move`: resolves `(x, y)` (or last waypoint) and runs `focusNodeAt(x, y)` (`ACTION_ACCESSIBILITY_FOCUS`) since Android has no OS-wide mouse cursor.
+  - `scroll`: computes centered swipe from `direction`/`amount` or `dx`/`dy`.
+  - `windows` & `shell`: throw `UnsupportedOperationException` -> `ERR_UNSUPPORTED`.
+- **`ScreenCaptureManager.kt`:** `AccessibilityService.takeScreenshot()` on API 30+ (`auto` / `accessibility`); `MediaProjection` + `VirtualDisplay` + `ImageReader` fallback for `< API 30` or `--method projection`; rejects `--method desktop` with `ERR_INVALID_PAYLOAD`.
 
-### 7.2 `InternalAudioRecorder`
-- Requires Android 10 (`API 29+`) + `RECORD_AUDIO` + active `MediaProjection` foreground service (`foregroundServiceType="dataSync|mediaProjection|microphone"`).
-- Uses `AudioPlaybackCaptureConfiguration.Builder(mediaProjection).addMatchingUsage(AudioAttributes.USAGE_MEDIA).addMatchingUsage(AudioAttributes.USAGE_GAME).addMatchingUsage(AudioAttributes.USAGE_UNKNOWN).build()`.
-- Streams PCM16 `44100 Hz` mono into a clean 44-byte RIFF/WAV header buffer and stops cleanly at `--duration` (max 60s).
-- If capture yields silence due to OS/DRM policy, returns metadata flag `drmOrOptOutWarning: true` so the CLI agent knows why.
+### 8.2 `OmniPilotImeService` (`InputMethodService`) & `KeyCodeMapper`
+- Optional IME declared via `ime_method.xml` and `BIND_INPUT_METHOD`, enabling hardware-equivalent key combos (`CTRL+W`, `CTRL+SHIFT+T`, `ALT+TAB`, `F1..F24`, `down`/`up` key holds, repeat) and reliable `InputConnection` text entry across WebViews, browsers, chat apps, and games.
+- **Key dispatch priority (`PilotForegroundService.executeKey`):**
+  1. Single `GLOBAL_ACTION_KEYS` with `action=press` (`HOME`, `BACK`, `RECENTS`, `NOTIFICATIONS`, `QUICK_SETTINGS`, `POWER_DIALOG`, `LOCK_SCREEN`, `TAKE_SCREENSHOT`).
+  2. Single `MEDIA_KEYS` (`VOLUME_*`, `MEDIA_*`) via `AudioManager`.
+  3. Active `OmniPilotImeService` (`InputConnection.sendKeyEvent` via `KeyCodeMapper` matching CLI `ALLOWED_KEYS` / `KEY_ALIASES`).
+  4. `PilotAccessibilityService.performKeyFallback` (`press` only for `ENTER`, `ESCAPE`, `TAB`, `DPAD_*`, `UP`/`DOWN`/`LEFT`/`RIGHT`, and `CTRL+A`/`CTRL+C`/`CTRL+V`/`CTRL+X`); anything else returns `ERR_UNSUPPORTED`.
 
-### 7.3 Dual Build Flavors (`github` vs `play`)
-- **`github` flavor** (`applicationIdSuffix ".oss"` optional or unified ID):
-  - Declares `MANAGE_EXTERNAL_STORAGE` in `src/github/AndroidManifest.xml`.
-  - Requests Android 11+ *"All files access"* settings intent for full `/sdcard/` automation.
-- **`play` flavor**:
-  - Strictly omits `MANAGE_EXTERNAL_STORAGE`.
-  - Uses Android Storage Access Framework (`ACTION_OPEN_DOCUMENT_TREE`) so the user picks an allowed root directory (e.g., `Downloads/DroidPilot`), persisted via `takePersistableUriPermission()`.
+### 8.3 `InternalAudioRecorder` & Flavor Storage Isolation
+- `InternalAudioRecorder.kt` captures `AudioPlaybackCaptureConfiguration` (`USAGE_MEDIA`, `USAGE_GAME`, `USAGE_UNKNOWN`) or `mic` into 44.1 kHz mono PCM16 WAV (up to 60s) with `drmOrOptOutWarning` silence detection.
+- `github` flavor (`src/github/`): declares `MANAGE_EXTERNAL_STORAGE` for full `/sdcard/` access.
+- `play` flavor (`src/play/`): strictly omits `MANAGE_EXTERNAL_STORAGE`; uses Storage Access Framework (`ACTION_OPEN_DOCUMENT_TREE` + `DocumentFile`).
 
----
-
-## 8. Android App UI & UX Specification
-
-### Design Philosophy
-- **Single-Screen Material 3 Dark-First Interface** (no complex drawer/tabs — clean, fast, obvious in 5 seconds).
-- **Minimalist Control Focus:** Open app -> paste URL -> tap **Connect** -> verify green permission dots -> minimize app.
-
-### Screen Wireframe
+### 8.4 Android Single-Screen Material 3 UI & Notification Wireframe
 
 ```text
 +-------------------------------------------------------+
-|  DroidPilot                        [ * Connected ]    |
-|  v0.1.0 (github)                                      |
+|  OmniPilot                         [ * Connected ]    |
+|  v1.0.0 (github)                                      |
 +-------------------------------------------------------+
 |  CONNECTION                                           |
 |  +-----------------------------------------------+    |
-|  | wss://pilot.example.com/?code=K9M4-P2X7  [Paste]   |
+|  | wss://pilot.example.com/?code=K9M4-P2X7 [Paste]|   |
 |  +-----------------------------------------------+    |
-|  [x] Allow insecure ws:// (VPS IP / local testing)    |
+|  [ ] Allow insecure ws:// (VPS IP / local testing)    |
 |                                                       |
 |  [  Disconnect  ]              [ Pause Control ]      |
 +-------------------------------------------------------+
 |  PERMISSIONS STATUS                                   |
 |  (*) Accessibility Service        [ Active / Grant ]  |
-|      -> If off on Android 13+: [Restricted Guide]     |
+|      -> If off on Android 13+: [Restricted Settings]  |
 |  (*) Screen & Internal Audio      [ Ready / Grant ]   |
 |  (*) File Access (github/play)    [ Granted / Manage ]|
 |  (*) Persistent Notification      [ Granted / Grant ] |
+|  (*) OmniPilot Keyboard (Optional)[ Enable/Select ]   |
 +-------------------------------------------------------+
 |  SAFETY & AGENT LOG                                   |
 |  [x] Confirm sensitive actions (file writes)          |
 |  [ ] Include non-interactive layout nodes             |
 |                                                       |
-|  Recent Commands:                                     |
+|  Recent Commands                                      |
 |  18:05:01  screenshot                          [OK]   |
-|  18:05:04  tap                                 [OK]   |
-|  18:05:07  pinch                               [OK]   |
+|  18:05:04  click                               [OK]   |
+|  18:05:07  key (CTRL+W)                        [OK]   |
 +-------------------------------------------------------+
 ```
 
-### Persistent Foreground Notification
-Always visible while connected or awaiting reconnect:
-- **Title:** `DroidPilot Active — Connected to <host>` (or `DroidPilot Paused` / `DroidPilot Reconnecting...` / `DroidPilot Connecting...` / `DroidPilot Standby`)
-- **Actions:** `[ Pause / Resume ]` | `[ Disconnect ]`
-- Allows instant physical override by the phone owner regardless of which app is currently on screen.
-
-### Android 13+ "Restricted Settings" Guided Helper
-When `AccessibilityService` is disabled and `SDK >= 33`, tapping **Grant** (or **Android 13+ Restricted Settings Guide**) opens an inline bottom sheet explaining the 3-step OS flow:
-1. Tap **1. Open App Info** (direct intent to `Settings.ACTION_APPLICATION_DETAILS_SETTINGS`).
-2. Tap the top-right **3-dot menu (`⋮`) -> "Allow restricted settings"**.
-3. Return and tap **2. Accessibility** (direct intent to `Settings.ACTION_ACCESSIBILITY_SETTINGS`) -> enable DroidPilot.
+- **Foreground Notification Titles (`PilotForegroundService.kt`):** `OmniPilot Active — Connected to <host>`, `OmniPilot Paused`, `OmniPilot Reconnecting...`, `OmniPilot Connecting...`, `OmniPilot Standby` with `[ Pause / Resume ]` and `[ Disconnect ]` actions.
+- **Android 13+ Guide (`RestrictedSettingsSheet.kt`):** Direct deep-links to `ACTION_APPLICATION_DETAILS_SETTINGS` ("Allow restricted settings") and `ACTION_ACCESSIBILITY_SETTINGS`.
 
 ---
 
-## 9. GitHub Actions CI/CD Pipeline (`.github/workflows/`)
+## 9. GitHub Actions CI/CD Workflows (`.github/workflows/`)
 
-### `ci.yml` (Triggers: every `push` on `main`/`feat/**`/`fix/**`/`docs/**` and `pull_request`)
-1. **`cli-test` job (`ubuntu-latest`, Node 20 & 22):**
-   - Verifies zero runtime `npm` dependencies, runs `node --check` on all `.js` files, `find cli/test -name "*.test.js" -print0 | xargs -0 node --test`, and smoke-checks `--help`/`--version`.
-2. **`android-check` job (`ubuntu-latest`, JDK 17, Gradle 8.10.2 via `setup-gradle`):**
-   - Verifies `play` flavor manifest omits `MANAGE_EXTERNAL_STORAGE`.
+### `ci.yml` (`push` on `main`/`feat/**`/`fix/**`/`docs/**` and `pull_request`)
+1. **`cli-test` (`ubuntu-latest`, Node 20 & 22):**
+   - Verifies empty `dependencies` in `cli/package.json`, runs `node --check` on every `.js` file, executes `cli/test/*.test.js` via `node --test`, and smoke-checks `--help` / `--version`.
+2. **`desktop-check` (`ubuntu-latest`, `windows-latest`, `macos-latest`, Go `1.24`):**
+   - Verifies zero `require` directives in `desktop/go.mod`, runs `go vet ./...`, `go test ./...`, and `go build ./cmd/omnipilot-agent`.
+3. **`android-check` (`ubuntu-latest`, JDK 17, Gradle 8.10.2):**
+   - Verifies `android/app/src/play/AndroidManifest.xml` omits `MANAGE_EXTERNAL_STORAGE`.
    - Runs `gradle :app:lintGithubDebug :app:lintPlayDebug :app:testGithubDebugUnitTest :app:testPlayDebugUnitTest :app:assembleGithubDebug :app:assemblePlayDebug --no-daemon`.
-   - Uploads debug APK (`app-github-debug.apk`) as workflow artifact so we can download and test via `gh run download` directly on phone!
+   - Uploads `app-github-debug` artifact (`app-github-debug.apk`).
 
-### `release.yml` (Trigger: tag `v*`)
-1. **`verify` job:** Runs full CLI checks/tests, `play` manifest check, and Android lint/unit tests (`lintGithubDebug`, `lintPlayDebug`, `testGithubDebugUnitTest`, `testPlayDebugUnitTest`).
-2. **`build-and-release` job:**
-   - Configures optional release keystore if GitHub Secrets (`ANDROID_KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`) are set (otherwise falls back to debug signing so release builds always produce installable artifacts).
-   - Builds `app-github-release.apk` (`:app:assembleGithubRelease`) and `app-play-release.aab` (`:app:bundlePlayRelease`).
-   - Packages `droidpilot-cli-v*.tar.gz` and generates `SHA256SUMS.txt`.
-   - Publishes a GitHub Release automatically (`permissions: contents: write`) with `.apk`, `.aab`, CLI tarball, and checksums attached.
+### `release.yml` (Tag `v*`)
+1. **`verify`:** Runs CLI verification, `play` manifest check, and Android lint/unit tests (`lintGithubDebug`, `lintPlayDebug`, `testGithubDebugUnitTest`, `testPlayDebugUnitTest`).
+2. **`build-desktop` (needs `verify`):** Builds and uploads 5 desktop targets:
+   - `omnipilot-agent-windows-amd64.exe` (`windows-latest`, `CGO_ENABLED=0`)
+   - `omnipilot-agent-linux-amd64` (`ubuntu-latest`, `CGO_ENABLED=0`)
+   - `omnipilot-agent-linux-arm64` (`ubuntu-latest`, `CGO_ENABLED=0`)
+   - `omnipilot-agent-darwin-arm64` (`macos-latest`, `CGO_ENABLED=1`)
+   - `omnipilot-agent-darwin-amd64` (`macos-latest`, `CGO_ENABLED=1`)
+3. **`build-and-release` (needs `verify`, `build-desktop`):**
+   - Decodes optional signing secrets (`ANDROID_KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`), builds `:app:assembleGithubRelease` (`.apk`) and `:app:bundlePlayRelease` (`.aab`), packages `omnipilot-cli-<tag>.tar.gz`, computes `SHA256SUMS.txt`, and publishes the GitHub Release via `gh release create`.
 
 ---
 
-## 10. Phased Implementation Milestones
+## 10. Current Milestone Status (`v1.0.0`)
 
-1. **Milestone 1 — Repo Foundation & Protocol Contract:**
-   - Initialize `git` repo, `.gitignore`, `README.md`, `cli/package.json`, shared protocol specification & schema tests.
-2. **Milestone 2 — Zero-Dep Node.js ESM CLI (`cli/`):**
-   - Implement RFC 6455 WebSocket server, HMAC-SHA256 challenge-response auth, local IPC daemon (`serve`), and all flag commands (`screenshot`, `ui-tree`, `tap`, `swipe`, `pinch`, `gesture`, `type`, `key`, `audio`, `files`, `clipboard`, `device-info`) + comprehensive `node --test` mock device integration suite.
-3. **Milestone 3 — Android Companion App (`android/`):**
-   - Scaffold Gradle project with `github`/`play` flavors, Jetpack Compose single-screen UI, `PilotForegroundService`, `PilotWsClient` + HMAC auth, `PilotAccessibilityService` (UI JSON + multi-touch `GestureEngine` + API 30+ `takeScreenshot`), `MediaProjection` + `InternalAudioRecorder`, and `StorageBridge`.
-4. **Milestone 4 — GitHub Actions CI/CD & First APK Build:**
-   - Push via `git` + configure GitHub repo/CI via `gh` CLI, verify `.github/workflows/ci.yml` passes cleanly on GitHub runners, download and install debug APK on phone.
-5. **Milestone 5 — Live E2E Verification & Release (`v0.1.0`):**
-   - Connect phone APK to Termux/VPS `droidc serve`, verify real `screenshot` into `./screenshots_droidC/`, multi-touch `pinch`, `audio`, and `files`, then tag release for APK + AAB generation.
+- **CLI (`cli/`):** Pure Node.js ESM multi-device server (`serve`, `pair`, `devices`, `status`, `stop`) and 27 remote commands across capture, input, windows, clipboard, storage, and shell.
+- **Desktop (`desktop/`):** Pure Go `1.24` companion agents implementing native Win32/COM, Linux X11/Wayland/AT-SPI2, and macOS CGo/Apple framework automation (`DarwinDriver` platform string normalization to `"macos"` remains to be aligned with `SUPPORTED_PLATFORMS` before live macOS pairing).
+- **Android (`android/`):** Kotlin Jetpack Compose app with `AccessibilityService`, optional `OmniPilotImeService` (`InputMethodService`), `MediaProjection` + `AudioPlaybackCapture`, and `github`/`play` storage flavor separation.
+- **CI/CD (`.github/workflows/`):** Automated multi-OS verification and `v*` release packaging across CLI, Desktop (5 targets), and Android (`.apk` + `.aab`).

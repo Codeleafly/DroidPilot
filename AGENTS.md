@@ -27,9 +27,9 @@ Read [PLAN.md](PLAN.md) before modifying architecture, wire protocol, or build f
   ```
 
 ### Desktop (`desktop/`) — Run Locally on Termux / Host OS (Offline, 0 Data) & Cross-Check
-- Run Go unit & protocol tests locally:
+- Run Go vet, unit & protocol tests locally:
   ```bash
-  cd desktop && go test ./...
+  cd desktop && go vet ./... && go test ./...
   ```
 - Cross-compile verify Windows & Linux pure-Go binaries offline:
   ```bash
@@ -78,11 +78,11 @@ Read [PLAN.md](PLAN.md) before modifying architecture, wire protocol, or build f
 - **Mandatory Challenge-Response Auth**: Never accept unauthenticated WebSocket control commands. Verify connections via single-use pairing code + HMAC-SHA256 nonce challenge using constant-time comparison (`crypto.timingSafeEqual`), then rotate to an ephemeral per-device session token.
 - **Gated Desktop Shell**: Desktop `shell` execution must be disabled by default and require explicit `--allow-shell` opt-in at agent startup plus interactive confirmation when sensitive-action confirmation is active.
 - **No Secrets in Git**: Never commit `.jks`/`.keystore` files, signing passwords, `.env` files, or pairing tokens. Release signing relies solely on GitHub Actions Secrets.
-- **On-Device Kill-Switch**: Preserve the Android persistent foreground notification (Pause/Disconnect) and desktop Pause/Disconnect + sensitive-action confirmation controls.
+- **On-Device Kill-Switch**: Preserve the Android persistent foreground notification (Pause/Disconnect) and desktop interactive terminal (`p`/`q`) + Windows/macOS global hotkey (`Ctrl+Alt+P`/`Ctrl+Alt+Q`) + sensitive-action confirmation controls.
 
 ## Code Conventions
 
 - Keep CLI modules small, single-purpose, and cleanly separated (`ws/`, `ipc/`, `commands/`, `protocol/`, `auth/`).
 - Keep Go desktop modules cleanly split (`protocol/`, `auth/`, `ws/`, `safety/`, `files/`, `human/`, `agent/`, `platform/`).
 - Validate every incoming/outgoing WebSocket and IPC payload against explicit protocol message schemas; return structured error codes rather than crashing the daemon or agent.
-- Always run `node --test`, `node --check`, and `go test ./...` after changes before concluding work.
+- Always run `node --test`, `node --check`, and `go vet ./... && go test ./...` after changes before concluding work.
