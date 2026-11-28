@@ -13,11 +13,11 @@ import {
 } from '../src/ws/frames.js';
 
 test('encodes and parses 7-bit masked text frame', () => {
-  const frame = encodeTextFrame('hello droidpilot', { masked: true });
+  const frame = encodeTextFrame('hello omnipilot', { masked: true });
   const parser = new FrameParser({ requireMasked: true });
   const messages = parser.push(frame);
   assert.equal(messages.length, 1);
-  assert.deepEqual(messages[0], { type: 'text', data: 'hello droidpilot' });
+  assert.deepEqual(messages[0], { type: 'text', data: 'hello omnipilot' });
 });
 
 test('encodes and parses 16-bit (126..65535) binary frame', () => {
@@ -38,7 +38,6 @@ test('encodes and parses 64-bit (>65535) binary frame across split TCP chunks', 
   const parser = new FrameParser({ requireMasked: true });
 
   const out = [];
-  // Feed in tiny uneven chunks to exercise partial header & payload buffering
   for (let offset = 0; offset < frame.length; offset += 137) {
     out.push(...parser.push(frame.subarray(offset, offset + 137)));
   }
@@ -88,7 +87,6 @@ test('rejects frames with non-zero RSV bits and oversized payloads', () => {
 
 test('handles multi-byte UTF-8 split across fragmented frames and rejects invalid UTF-8 with 1007', () => {
   const emojiBytes = Buffer.from('hi 🚀!', 'utf8');
-  // Split right inside the 4-byte 🚀 UTF-8 sequence
   const part1 = encodeFrame({ opcode: OPCODES.TEXT, payload: emojiBytes.subarray(0, 5), fin: false, masked: true });
   const part2 = encodeFrame({ opcode: OPCODES.CONTINUATION, payload: emojiBytes.subarray(5), fin: true, masked: true });
 
@@ -111,13 +109,13 @@ test('validates close codes and truncates long close reasons cleanly', () => {
   const parser = new FrameParser({ requireMasked: false });
   const badCodeFrame = encodeFrame({
     opcode: OPCODES.CLOSE,
-    payload: Buffer.from([0x03, 0xed]), // 1005 forbidden on wire
+    payload: Buffer.from([0x03, 0xed]),
     fin: true,
     masked: false,
   });
   assert.throws(() => parser.push(badCodeFrame), (err) => err instanceof WsFrameError && err.closeCode === 1002);
 
-  const longReason = '🚀'.repeat(40); // 160 bytes UTF-8
+  const longReason = '🚀'.repeat(40);
   const encoded = encodeCloseFrame(1005, longReason, { masked: false });
   const parsed = parser.push(encoded);
   assert.equal(parsed.length, 1);

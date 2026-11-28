@@ -46,11 +46,12 @@ export function connectIpcSocket(state) {
 }
 
 /**
- * Sends a single IPC request to the running `droidpilot serve` daemon.
+ * Sends a single IPC request to the running `omnipilot serve` daemon.
  */
 export async function sendIpcCommand({
   action,
   params = {},
+  target = undefined,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   binaryBuffer = null,
   binaryKind = undefined,
@@ -63,7 +64,7 @@ export async function sendIpcCommand({
       ok: false,
       error: {
         code: ERROR_CODES.ERR_DAEMON_NOT_RUNNING,
-        message: 'DroidPilot daemon is not running. Start it first with: droidpilot serve',
+        message: 'OmniPilot daemon is not running. Start it first with: omnipilot serve',
       },
     };
   }
@@ -82,7 +83,7 @@ export async function sendIpcCommand({
       ok: false,
       error: {
         code: ERROR_CODES.ERR_DAEMON_NOT_RUNNING,
-        message: `Cannot connect to DroidPilot daemon (${err.code || err.message}). Start it with: droidpilot serve`,
+        message: `Cannot connect to OmniPilot daemon (${err.code || err.message}). Start it with: omnipilot serve`,
       },
     };
   }
@@ -150,6 +151,7 @@ export async function sendIpcCommand({
       token: state.ipcToken,
       action,
       params,
+      target: target || undefined,
       timeoutMs,
       binaryBase64: binaryBuffer !== null && binaryBuffer !== undefined ? Buffer.from(binaryBuffer).toString('base64') : undefined,
       binaryKind,

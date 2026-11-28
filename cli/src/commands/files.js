@@ -10,15 +10,15 @@ import {
   printResult,
 } from './helpers.js';
 
-export const FILES_HELP = `Usage: droidpilot files <ls|read|write|mkdir> [options]
+export const FILES_HELP = `Usage: omnipilot files <ls|read|write|mkdir> [options]
 
-Manage files on the connected Android device (all-files in github flavor, SAF folder in play flavor).
+Manage files on the connected device (all-files in github flavor / desktop root, SAF folder in play flavor).
 
 Subcommands:
-  ls     [--path "<dir>"]
-  read   --path "<remote_file>" [--out <local_file>] [--out-dir ./files_droidC]
-  write  --in <local_file> --path "<remote_file>"
-  mkdir  --path "<dir>"
+  ls     [--path "<dir>"] [--target <dev>]
+  read   --path "<remote_file>" [--out <local_file>] [--out-dir ./files_omniC] [--target <dev>]
+  write  --in <local_file> --path "<remote_file>" [--target <dev>]
+  mkdir  --path "<dir>" [--target <dev>]
 `;
 
 export async function runFilesCommand(args) {
@@ -32,11 +32,12 @@ export async function runFilesCommand(args) {
     case 'ls': {
       const { values } = parseCommandArgs(rest, { path: { type: 'string', default: '' } });
       if (values.help) {
-        process.stdout.write('Usage: droidpilot files ls [--path "<dir>"] [--json]\n');
+        process.stdout.write('Usage: omnipilot files ls [--path "<dir>"] [--target <dev>] [--json]\n');
         return;
       }
       const res = await dispatchDeviceCommand({
         action: 'files.ls',
+        target: values.target,
         params: { path: values.path },
         timeoutMs: parseTimeoutMs(values.timeout),
       });
@@ -56,7 +57,7 @@ export async function runFilesCommand(args) {
         'out-dir': { type: 'string', default: DEFAULT_FILES_DIR },
       });
       if (values.help) {
-        process.stdout.write('Usage: droidpilot files read --path "<remote_file>" [--out <local_path>] [--out-dir ./files_droidC] [--json]\n');
+        process.stdout.write('Usage: omnipilot files read --path "<remote_file>" [--out <local_path>] [--out-dir ./files_omniC] [--target <dev>] [--json]\n');
         return;
       }
       if (!values.path) {
@@ -65,6 +66,7 @@ export async function runFilesCommand(args) {
 
       const res = await dispatchDeviceCommand({
         action: 'files.read',
+        target: values.target,
         params: { path: values.path },
         timeoutMs: parseTimeoutMs(values.timeout, 30_000),
       });
@@ -110,7 +112,7 @@ export async function runFilesCommand(args) {
         path: { type: 'string' },
       });
       if (values.help) {
-        process.stdout.write('Usage: droidpilot files write --in <local_file> --path "<remote_file>" [--json]\n');
+        process.stdout.write('Usage: omnipilot files write --in <local_file> --path "<remote_file>" [--target <dev>] [--json]\n');
         return;
       }
       if (!values.in || !values.path) {
@@ -137,6 +139,7 @@ export async function runFilesCommand(args) {
 
       const res = await dispatchDeviceCommand({
         action: 'files.write',
+        target: values.target,
         params: {
           path: values.path,
           byteLength: bytes.length,
@@ -159,7 +162,7 @@ export async function runFilesCommand(args) {
     case 'mkdir': {
       const { values } = parseCommandArgs(rest, { path: { type: 'string' } });
       if (values.help) {
-        process.stdout.write('Usage: droidpilot files mkdir --path "<dir>" [--json]\n');
+        process.stdout.write('Usage: omnipilot files mkdir --path "<dir>" [--target <dev>] [--json]\n');
         return;
       }
       if (!values.path) {
@@ -168,6 +171,7 @@ export async function runFilesCommand(args) {
 
       const res = await dispatchDeviceCommand({
         action: 'files.mkdir',
+        target: values.target,
         params: { path: values.path },
         timeoutMs: parseTimeoutMs(values.timeout),
       });

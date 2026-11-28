@@ -31,7 +31,36 @@ jobs:
         run: find cli/test -name "*.test.js" -print0 | xargs -0 node --test
 
       - name: Smoke check CLI entrypoint
-        run: node cli/bin/droidpilot.js --help && node cli/bin/droidpilot.js --version
+        run: node cli/bin/omnipilot.js --help && node cli/bin/omnipilot.js --version
+
+  desktop-check:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - name: Verify zero external Go dependencies
+        shell: bash
+        run: |
+          if grep -qE '^\s*require\s' desktop/go.mod; then
+            echo "desktop/go.mod must have zero external dependencies"
+            exit 1
+          fi
+
+      - name: Run Go tests and build desktop agent
+        working-directory: desktop
+        run: |
+          go test ./...
+          go build ./cmd/omnipilot-agent
 
   android-check:
     runs-on: ubuntu-latest

@@ -1,9 +1,13 @@
 # Node.js / CLI runtime
 node_modules/
 .droidpilot/
+.omnipilot/
 screenshots_droidC/
 audio_droidC/
 files_droidC/
+screenshots_omniC/
+audio_omniC/
+files_omniC/
 *.tar.gz
 *.tgz
 

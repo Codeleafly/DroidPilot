@@ -20,5 +20,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "DroidPilot"
+rootProject.name = "OmniPilot"
 include(":app")

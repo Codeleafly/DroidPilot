@@ -41,6 +41,7 @@ export class PilotWsServer extends EventEmitter {
     heartbeatIntervalMs = HEARTBEAT_INTERVAL_MS,
     heartbeatTimeoutMs = HEARTBEAT_TIMEOUT_MS,
     maxPayloadBytes = MAX_WS_PAYLOAD_BYTES,
+    maxDevices = 32,
     onActivity = null,
   } = {}) {
     super();
@@ -51,14 +52,14 @@ export class PilotWsServer extends EventEmitter {
     this.heartbeatIntervalMs = heartbeatIntervalMs;
     this.heartbeatTimeoutMs = heartbeatTimeoutMs;
     this.maxPayloadBytes = maxPayloadBytes;
+    this.maxDevices = maxDevices;
     this.onActivity = onActivity;
 
     this.httpServer = null;
-    this.activeSession = null;
+    this.activeSessions = new Map();
     this.sessions = new Set();
     this.pendingCommands = new Map();
     this.heartbeatTimer = null;
-    this.lastDeviceStatus = null;
   }
 
   async start() {
@@ -74,10 +75,12 @@ export class PilotWsServer extends EventEmitter {
         return;
       }
       if (pathname === '/health') {
+        const devices = this.getConnectedDevices();
         const body = JSON.stringify({
           ok: true,
-          service: 'droidpilot',
-          connected: Boolean(this.activeSession?.authenticated),
+          service: 'omnipilot',
+          connected: devices.length > 0,
+          deviceCount: devices.length,
         });
         res.writeHead(200, {
           'content-type': 'application/json',
@@ -121,17 +124,114 @@ export class PilotWsServer extends EventEmitter {
     return this.httpServer.address();
   }
 
-  getConnectedDevice() {
-    if (!this.activeSession || !this.activeSession.authenticated) return null;
+  #formatDeviceInfo(session) {
     return {
-      deviceId: this.activeSession.deviceId,
-      deviceName: this.activeSession.deviceName,
-      sdkInt: this.activeSession.sdkInt,
-      appVersion: this.activeSession.appVersion || null,
-      connectedAt: this.activeSession.connectedAt,
-      lastPongAt: this.activeSession.lastPongAt,
-      latencyMs: this.activeSession.latencyMs,
-      status: this.lastDeviceStatus,
+      deviceId: session.deviceId,
+      deviceName: session.deviceName,
+      platform: session.platform,
+      osVersion: session.osVersion || null,
+      arch: session.arch || null,
+      sdkInt: session.sdkInt,
+      appVersion: session.appVersion || null,
+      capabilities: session.capabilities || [],
+      connectedAt: session.connectedAt,
+      lastPongAt: session.lastPongAt,
+      latencyMs: session.latencyMs,
+      status: session.lastStatus || null,
+    };
+  }
+
+  getConnectedDevices() {
+    const out = [];
+    for (const session of this.activeSessions.values()) {
+      if (session.authenticated && !session.closed && !session.socket.destroyed) {
+        out.push(this.#formatDeviceInfo(session));
+      }
+    }
+    return out;
+  }
+
+  getConnectedDevice(target = null) {
+    if (!target) {
+      const devices = this.getConnectedDevices();
+      return devices.length > 0 ? devices[0] : null;
+    }
+    const resolved = this.#resolveTargetSession(target);
+    return resolved.ok ? this.#formatDeviceInfo(resolved.session) : null;
+  }
+
+  #resolveTargetSession(target) {
+    const live = Array.from(this.activeSessions.values()).filter(
+      (s) => s.authenticated && !s.closed && !s.socket.destroyed,
+    );
+    if (live.length === 0) {
+      return {
+        ok: false,
+        error: {
+          code: ERROR_CODES.ERR_DEVICE_OFFLINE,
+          message: 'No device is currently connected to the OmniPilot server.',
+        },
+      };
+    }
+
+    const trimmed = typeof target === 'string' ? target.trim() : '';
+    if (!trimmed) {
+      if (live.length === 1) {
+        return { ok: true, session: live[0] };
+      }
+      const list = live.map((s) => `${s.deviceId} (${s.platform}: ${s.deviceName})`).join(', ');
+      return {
+        ok: false,
+        error: {
+          code: ERROR_CODES.ERR_AMBIGUOUS_TARGET,
+          message: `Multiple devices connected (${list}). Pass --target <deviceId|platform|name>.`,
+        },
+      };
+    }
+
+    // 1. Exact deviceId
+    const exactId = live.find((s) => s.deviceId === trimmed);
+    if (exactId) return { ok: true, session: exactId };
+
+    const lower = trimmed.toLowerCase();
+
+    // 2. Exact platform match (android, windows, linux, macos)
+    const byPlatform = live.filter((s) => (s.platform || '').toLowerCase() === lower);
+    if (byPlatform.length === 1) return { ok: true, session: byPlatform[0] };
+    if (byPlatform.length > 1) {
+      const list = byPlatform.map((s) => `${s.deviceId} (${s.deviceName})`).join(', ');
+      return {
+        ok: false,
+        error: {
+          code: ERROR_CODES.ERR_AMBIGUOUS_TARGET,
+          message: `Multiple "${lower}" devices connected: ${list}. Specify --target <deviceId>.`,
+        },
+      };
+    }
+
+    // 3. Unique deviceId prefix or case-insensitive deviceName substring
+    const byPrefixOrName = live.filter(
+      (s) => s.deviceId.toLowerCase().startsWith(lower) || (s.deviceName || '').toLowerCase().includes(lower),
+    );
+    if (byPrefixOrName.length === 1) return { ok: true, session: byPrefixOrName[0] };
+    if (byPrefixOrName.length > 1) {
+      const list = byPrefixOrName.map((s) => `${s.deviceId} (${s.platform}: ${s.deviceName})`).join(', ');
+      return {
+        ok: false,
+        error: {
+          code: ERROR_CODES.ERR_AMBIGUOUS_TARGET,
+          message: `Target "${trimmed}" matched multiple devices: ${list}. Specify --target <deviceId>.`,
+        },
+      };
+    }
+
+    const available = live.map((s) => `${s.deviceId} (${s.platform}: ${s.deviceName})`).join(', ');
+    return {
+      ok: false,
+      error: {
+        code: ERROR_CODES.ERR_TARGET_NOT_FOUND,
+        message: `Target "${trimmed}" not found. Connected: ${available}`,
+      },
     };
   }
 
@@ -146,7 +246,7 @@ export class PilotWsServer extends EventEmitter {
     for (const session of Array.from(this.sessions)) {
       this.#closeSession(session, 1001, 'Server shutting down', { immediateDestroy: true });
     }
-    this.activeSession = null;
+    this.activeSessions.clear();
 
     if (this.httpServer) {
       const srv = this.httpServer;
@@ -165,21 +265,16 @@ export class PilotWsServer extends EventEmitter {
   }
 
   /**
-   * Sends a validated RPC command to the currently connected Android device.
+   * Sends a validated RPC command to the selected (or sole) connected device.
    */
   async sendCommand(command, params = {}, options = {}) {
     validateCommandParams(command, params);
 
-    const session = this.activeSession;
-    if (!session || !session.authenticated || session.socket.destroyed) {
-      return {
-        ok: false,
-        error: {
-          code: ERROR_CODES.ERR_DEVICE_OFFLINE,
-          message: 'No Android device is currently connected to the DroidPilot server.',
-        },
-      };
+    const resolved = this.#resolveTargetSession(options.target);
+    if (!resolved.ok) {
+      return { ok: false, error: resolved.error };
     }
+    const session = resolved.session;
 
     const id = crypto.randomUUID();
     const timeoutMs = Number.isInteger(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : 15_000;
@@ -201,6 +296,7 @@ export class PilotWsServer extends EventEmitter {
       this.pendingCommands.set(id, {
         id,
         command,
+        session,
         resolve,
         timer,
         response: null,
@@ -308,12 +404,17 @@ export class PilotWsServer extends EventEmitter {
       authTimer: null,
       deviceId: null,
       deviceName: null,
+      platform: null,
+      osVersion: null,
+      arch: null,
       sdkInt: null,
       appVersion: null,
+      capabilities: [],
       connectedAt: null,
       lastPongAt: Date.now(),
       pingSentAt: null,
       latencyMs: null,
+      lastStatus: null,
       closed: false,
     };
     this.sessions.add(session);
@@ -439,11 +540,11 @@ export class PilotWsServer extends EventEmitter {
         session.lastPongAt = Date.now();
         break;
       case WS_MESSAGE_TYPES.DEVICE_STATUS:
-        this.lastDeviceStatus = msg;
-        this.emit('device_status', msg);
+        session.lastStatus = msg;
+        this.emit('device_status', { deviceId: session.deviceId, status: msg });
         break;
       case WS_MESSAGE_TYPES.CMD_RESPONSE:
-        this.#handleCmdResponse(msg);
+        this.#handleCmdResponse(session, msg);
         break;
       default:
         break;
@@ -457,18 +558,17 @@ export class PilotWsServer extends EventEmitter {
       return;
     }
 
-    if (this.activeSession && this.activeSession !== session && !this.activeSession.closed) {
-      if (this.activeSession.deviceId !== msg.deviceId) {
-        this.#sendAuthErrorAndClose(
-          session,
-          ERROR_CODES.ERR_DEVICE_BUSY,
-          'Another device is already connected to this server.',
-          4003,
-        );
-        return;
-      }
-      // Same device reconnected: replace stale socket cleanly
-      this.#closeSession(this.activeSession, 1000, 'Replaced by reconnect');
+    const existing = this.activeSessions.get(msg.deviceId);
+    if (existing && existing !== session && !existing.closed) {
+      this.#closeSession(existing, 1000, 'Replaced by reconnect');
+    } else if (!existing && this.activeSessions.size >= this.maxDevices) {
+      this.#sendAuthErrorAndClose(
+        session,
+        ERROR_CODES.ERR_DEVICE_BUSY,
+        `Maximum connected devices limit (${this.maxDevices}) reached.`,
+        4003,
+      );
+      return;
     }
 
     if (session.authTimer) {
@@ -476,14 +576,24 @@ export class PilotWsServer extends EventEmitter {
       session.authTimer = null;
     }
 
+    const inferredPlatform = typeof msg.platform === 'string'
+      ? msg.platform.toLowerCase()
+      : 'android';
+
     session.authenticated = true;
     session.deviceId = msg.deviceId;
-    session.deviceName = typeof msg.deviceName === 'string' ? msg.deviceName : 'Android Device';
+    session.deviceName = typeof msg.deviceName === 'string' ? msg.deviceName : `${inferredPlatform} device`;
+    session.platform = inferredPlatform;
+    session.osVersion = typeof msg.osVersion === 'string' ? msg.osVersion : null;
+    session.arch = typeof msg.arch === 'string' ? msg.arch : null;
     session.sdkInt = Number.isInteger(msg.sdkInt) ? msg.sdkInt : null;
     session.appVersion = typeof msg.appVersion === 'string' ? msg.appVersion : null;
+    session.capabilities = Array.isArray(msg.capabilities)
+      ? msg.capabilities.filter((c) => typeof c === 'string')
+      : [];
     session.connectedAt = new Date().toISOString();
     session.lastPongAt = Date.now();
-    this.activeSession = session;
+    this.activeSessions.set(msg.deviceId, session);
 
     this.#writeSocket(
       session,
@@ -494,7 +604,7 @@ export class PilotWsServer extends EventEmitter {
         }),
       ),
     );
-    this.emit('device_connected', this.getConnectedDevice());
+    this.emit('device_connected', this.#formatDeviceInfo(session));
   }
 
   #handleBinaryFrame(session, data) {
@@ -508,7 +618,7 @@ export class PilotWsServer extends EventEmitter {
 
     const { metadata, payload } = decoded;
     const entry = this.pendingCommands.get(metadata.id);
-    if (!entry) return;
+    if (!entry || entry.session !== session) return;
 
     const chunkIndex = metadata.chunkIndex ?? 0;
     const totalChunks = metadata.totalChunks ?? 1;
@@ -532,9 +642,9 @@ export class PilotWsServer extends EventEmitter {
     this.#tryCompletePending(metadata.id);
   }
 
-  #handleCmdResponse(msg) {
+  #handleCmdResponse(session, msg) {
     const entry = this.pendingCommands.get(msg.id);
-    if (!entry) return;
+    if (!entry || entry.session !== session) return;
     entry.response = msg;
     this.#tryCompletePending(msg.id);
   }
@@ -609,19 +719,18 @@ export class PilotWsServer extends EventEmitter {
   }
 
   #tickHeartbeat() {
-    const session = this.activeSession;
-    if (!session || session.closed || !session.authenticated) return;
-
     const now = Date.now();
-    if (now - session.lastPongAt > this.heartbeatTimeoutMs) {
-      this.#closeSession(session, 1001, 'Heartbeat timeout');
-      return;
+    for (const session of Array.from(this.activeSessions.values())) {
+      if (session.closed || !session.authenticated) continue;
+      if (now - session.lastPongAt > this.heartbeatTimeoutMs) {
+        this.#closeSession(session, 1001, 'Heartbeat timeout');
+        continue;
+      }
+      session.pingSentAt = now;
+      const payload = Buffer.allocUnsafe(8);
+      payload.writeBigUInt64BE(BigInt(now), 0);
+      this.#writeSocket(session, encodePingFrame(payload));
     }
-
-    session.pingSentAt = now;
-    const payload = Buffer.allocUnsafe(8);
-    payload.writeBigUInt64BE(BigInt(now), 0);
-    this.#writeSocket(session, encodePingFrame(payload));
   }
 
   #sendAuthErrorAndClose(session, code, message, wsCode) {
@@ -675,11 +784,22 @@ export class PilotWsServer extends EventEmitter {
       clearTimeout(session.authTimer);
       session.authTimer = null;
     }
-    if (this.activeSession === session) {
-      this.activeSession = null;
-      this.lastDeviceStatus = null;
-      this.#failAllPending(ERROR_CODES.ERR_DEVICE_OFFLINE, 'Device disconnected.');
-      this.emit('device_disconnected', { deviceId: session.deviceId });
+    if (session.deviceId && this.activeSessions.get(session.deviceId) === session) {
+      this.activeSessions.delete(session.deviceId);
+      this.#failSessionPending(session, ERROR_CODES.ERR_DEVICE_OFFLINE, 'Device disconnected.');
+      this.emit('device_disconnected', { deviceId: session.deviceId, platform: session.platform });
+    }
+  }
+
+  #failSessionPending(session, code, message) {
+    for (const [id, entry] of this.pendingCommands.entries()) {
+      if (entry.session !== session) continue;
+      clearTimeout(entry.timer);
+      this.pendingCommands.delete(id);
+      entry.resolve({
+        ok: false,
+        error: { code, message },
+      });
     }
   }
 

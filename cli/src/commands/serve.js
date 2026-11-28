@@ -16,15 +16,15 @@ import { ERROR_CODES, ProtocolError } from '../protocol/schema.js';
 import { PilotWsServer } from '../ws/server.js';
 import { buildSmartConnectUrl, parseCommandArgs, parseIntOpt } from './helpers.js';
 
-export const SERVE_HELP = `Usage: droidpilot serve [options]
+export const SERVE_HELP = `Usage: omnipilot serve [options]
 
-Start the DroidPilot WebSocket & local IPC daemon.
+Start the OmniPilot WebSocket & local IPC multi-device daemon.
 
 Options:
   --host <ip>            Bind host (default: 127.0.0.1)
   --port <num>           WebSocket listen port (default: 8765)
   --public-url <url>     Public ws:// or wss:// URL printed with pairing code
-  --out-dir <path>       Capture directory recorded in daemon state (default: ./screenshots_droidC)
+  --out-dir <path>       Capture directory recorded in daemon state (default: ./screenshots_omniC)
   --daemon               Run server detached in background
   --idle-timeout <sec>   Auto-shutdown after N idle seconds (0 = disabled)
   --json                 Output startup info as JSON (best with --daemon)
@@ -81,6 +81,7 @@ export async function startDaemonInstance({
     wsServer,
     stateDir,
     publicUrl: smartUrl,
+    baseUrl: publicUrl,
     outDir,
     onActivity: resetIdleTimer,
     onStopRequested: () => stopFn?.('ipc_stop'),
@@ -132,8 +133,8 @@ export async function startDaemonInstance({
 }
 
 async function spawnDetachedDaemon(rawArgs, { stateDir, json }) {
-  const binPath = fileURLToPath(new URL('../../bin/droidpilot.js', import.meta.url));
-  const valueFlags = new Set(['--host', '--port', '--public-url', '--out-dir', '--idle-timeout', '--timeout']);
+  const binPath = fileURLToPath(new URL('../../bin/omnipilot.js', import.meta.url));
+  const valueFlags = new Set(['--host', '--port', '--public-url', '--out-dir', '--idle-timeout', '--timeout', '--target']);
   const filteredArgs = [];
   for (let i = 0; i < rawArgs.length; i++) {
     const a = rawArgs[i];
@@ -151,7 +152,7 @@ async function spawnDetachedDaemon(rawArgs, { stateDir, json }) {
   const child = spawn(process.execPath, [binPath, 'serve', ...filteredArgs], {
     detached: true,
     stdio: ['ignore', logFd, logFd],
-    env: { ...process.env, DROIDPILOT_DAEMON_CHILD: '1' },
+    env: { ...process.env, OMNIPILOT_DAEMON_CHILD: '1' },
   });
   let earlyExit = null;
   const onEarlyExit = (code, signal) => {
@@ -200,7 +201,7 @@ async function spawnDetachedDaemon(rawArgs, { stateDir, json }) {
       }, null, 2)}\n`,
     );
   } else {
-    process.stdout.write(`DroidPilot daemon started (PID ${state.pid})\n`);
+    process.stdout.write(`OmniPilot daemon started (PID ${state.pid})\n`);
     process.stdout.write(`Connect URL: ${state.publicUrl}\n`);
     process.stdout.write(`Log file:    ${logPath}\n`);
   }
@@ -236,7 +237,7 @@ export async function runServeCommand(args) {
   }
 
   const stateDir = getStateDir();
-  if (values.daemon && process.env.DROIDPILOT_DAEMON_CHILD !== '1') {
+  if (values.daemon && process.env.OMNIPILOT_DAEMON_CHILD !== '1') {
     await spawnDetachedDaemon(args, { stateDir, json: values.json });
     return;
   }
@@ -262,20 +263,22 @@ export async function runServeCommand(args) {
       }, null, 2)}\n`,
     );
   } else {
-    process.stdout.write(`DroidPilot WebSocket server listening on ${instance.wsAddress.address}:${instance.wsAddress.port}\n`);
-    process.stdout.write(`Connect URL (paste into DroidPilot Android app):\n`);
+    process.stdout.write(`OmniPilot WebSocket server listening on ${instance.wsAddress.address}:${instance.wsAddress.port}\n`);
+    process.stdout.write(`Connect URL (paste into OmniPilot Android/Desktop agent):\n`);
     process.stdout.write(`  ${instance.smartUrl}\n`);
-    process.stdout.write(`Press Ctrl+C or run "droidpilot stop" to shut down.\n`);
+    process.stdout.write(`Run "omnipilot pair" to issue additional single-use device pairing URLs.\n`);
+    process.stdout.write(`Press Ctrl+C or run "omnipilot stop" to shut down.\n`);
   }
 
   instance.wsServer.on('device_connected', (dev) => {
     if (!values.json) {
-      process.stdout.write(`[connected] ${dev.deviceName} (${dev.deviceId}, Android SDK ${dev.sdkInt ?? '?'})\n`);
+      const plat = dev.sdkInt != null ? `${dev.platform} SDK ${dev.sdkInt}` : dev.platform;
+      process.stdout.write(`[connected] ${dev.deviceName} (${dev.deviceId}, ${plat})\n`);
     }
   });
   instance.wsServer.on('device_disconnected', (dev) => {
     if (!values.json) {
-      process.stdout.write(`[disconnected] ${dev.deviceId || 'device'}\n`);
+      process.stdout.write(`[disconnected] ${dev.deviceId || 'device'} (${dev.platform || '?'})\n`);
     }
   });
 

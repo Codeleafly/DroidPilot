@@ -3,6 +3,8 @@ import { ERROR_CODES, ProtocolError } from '../protocol/schema.js';
 import {
   dispatchDeviceCommand,
   parseCommandArgs,
+  parseIntOpt,
+  parseJsonOpt,
   parseTimeoutMs,
   printResult,
 } from './helpers.js';
@@ -11,28 +13,35 @@ export async function runLaunchCommand(args) {
   const { values } = parseCommandArgs(args, {
     package: { type: 'string' },
     component: { type: 'string' },
+    app: { type: 'string' },
+    args: { type: 'string' },
   });
   if (values.help) {
-    process.stdout.write('Usage: droidpilot launch (--package <pkg> | --component <pkg/activity>) [--json]\n');
+    process.stdout.write('Usage: omnipilot launch (--package <pkg> | --component <pkg/activity> | --app <name_or_path>) [--args \'["..."]\'] [--target <dev>] [--json]\n');
     return;
   }
-  if (!values.package && !values.component) {
-    throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'launch requires --package or --component.');
+  if (!values.package && !values.component && !values.app) {
+    throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'launch requires --package, --component, or --app.');
   }
+
+  const params = {
+    packageName: values.package || null,
+    component: values.component || null,
+    ...(values.app ? { app: values.app } : {}),
+    ...(values.args ? { args: parseJsonOpt(values.args, 'args') } : {}),
+  };
 
   const res = await dispatchDeviceCommand({
     action: 'launch',
-    params: {
-      packageName: values.package || null,
-      component: values.component || null,
-    },
+    target: values.target,
+    params,
     timeoutMs: parseTimeoutMs(values.timeout),
   });
 
   printResult({
     json: values.json,
     data: res.data || {},
-    lines: [`Launched ${values.component || values.package}`],
+    lines: [`Launched ${values.app || values.component || values.package}`],
   });
 }
 
@@ -41,7 +50,7 @@ export async function runOpenUrlCommand(args) {
     url: { type: 'string' },
   });
   if (values.help) {
-    process.stdout.write('Usage: droidpilot open-url --url "<https://...>" [--json]\n');
+    process.stdout.write('Usage: omnipilot open-url --url "<https://...>" [--target <dev>] [--json]\n');
     return;
   }
   if (!values.url) {
@@ -50,6 +59,7 @@ export async function runOpenUrlCommand(args) {
 
   const res = await dispatchDeviceCommand({
     action: 'open_url',
+    target: values.target,
     params: { url: values.url },
     timeoutMs: parseTimeoutMs(values.timeout),
   });
@@ -68,7 +78,7 @@ export async function runClipboardCommand(args) {
     true,
   );
   if (values.help) {
-    process.stdout.write('Usage: droidpilot clipboard <get|set> [--text "..."] [--json]\n');
+    process.stdout.write('Usage: omnipilot clipboard <get|set> [--text "..."] [--target <dev>] [--json]\n');
     return;
   }
 
@@ -82,6 +92,7 @@ export async function runClipboardCommand(args) {
 
   const res = await dispatchDeviceCommand({
     action: 'clipboard',
+    target: values.target,
     params: {
       action,
       text: values.text,
@@ -99,27 +110,189 @@ export async function runClipboardCommand(args) {
 export async function runDeviceInfoCommand(args) {
   const { values } = parseCommandArgs(args, {});
   if (values.help) {
-    process.stdout.write('Usage: droidpilot device-info [--json]\n');
+    process.stdout.write('Usage: omnipilot device-info [--target <dev>] [--json]\n');
     return;
   }
 
   const res = await dispatchDeviceCommand({
     action: 'device_info',
+    target: values.target,
     params: {},
     timeoutMs: parseTimeoutMs(values.timeout),
   });
 
   const info = res.data || {};
   const screenText = info.screen ? `${info.screen.width}x${info.screen.height} (${info.screen.densityDpi}dpi)` : 'unknown';
+  const platText = info.platform ? `${info.platform}${info.osVersion ? ` ${info.osVersion}` : ''}${info.sdkInt ? ` (SDK ${info.sdkInt})` : ''}` : `SDK ${info.sdkInt ?? '?'}`;
   printResult({
     json: values.json,
     data: info,
     lines: [
-      `Device:         ${info.deviceName || 'unknown'} (SDK ${info.sdkInt ?? '?'})`,
+      `Device:         ${info.deviceName || 'unknown'} (${platText})`,
       `Screen:         ${screenText}`,
-      `Battery:        ${info.batteryLevel ?? '?'}%`,
-      `Active app:     ${info.activePackage || 'unknown'}`,
+      ...(info.batteryLevel != null && info.batteryLevel >= 0 ? [`Battery:        ${info.batteryLevel}%`] : []),
+      `Active target:  ${info.activeWindow || info.activePackage || 'unknown'}`,
       `Paused:         ${info.paused ? 'yes' : 'no'}`,
+    ],
+  });
+}
+
+export async function runWindowsCommand(args) {
+  if (args.length === 0 || args[0] === '--help' || args[0] === '-h') {
+    process.stdout.write(
+      `Usage: omnipilot windows <list|focus> [options]\n\nSubcommands:\n  list    List open desktop windows\n  focus   Focus window by --id, --title, or --pid\n`,
+    );
+    return;
+  }
+
+  const [sub, ...rest] = args;
+  if (sub === 'list') {
+    const { values } = parseCommandArgs(rest, {});
+    if (values.help) {
+      process.stdout.write('Usage: omnipilot windows list [--target <dev>] [--json]\n');
+      return;
+    }
+    const res = await dispatchDeviceCommand({
+      action: 'windows',
+      target: values.target,
+      params: { action: 'list' },
+      timeoutMs: parseTimeoutMs(values.timeout),
+    });
+    const windows = Array.isArray(res.data?.windows) ? res.data.windows : [];
+    printResult({
+      json: values.json,
+      data: { windows },
+      lines: windows.map((w) => `${w.focused ? '*' : ' '} [${w.id}] pid=${w.pid ?? '?'}  ${w.title || '(untitled)'}`),
+    });
+    return;
+  }
+
+  if (sub === 'focus') {
+    const { values } = parseCommandArgs(rest, {
+      id: { type: 'string' },
+      title: { type: 'string' },
+      pid: { type: 'string' },
+    });
+    if (values.help) {
+      process.stdout.write('Usage: omnipilot windows focus (--id <hwnd> | --title "<substr>" | --pid <int>) [--target <dev>] [--json]\n');
+      return;
+    }
+    const pid = parseIntOpt(values.pid, 'pid', { min: 1, max: 2_147_483_647 });
+    if (!values.id && !values.title && pid === undefined) {
+      throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'windows focus requires --id, --title, or --pid.');
+    }
+    const params = {
+      action: 'focus',
+      ...(values.id ? { id: values.id } : {}),
+      ...(values.title ? { title: values.title } : {}),
+      ...(pid !== undefined ? { pid } : {}),
+    };
+    const res = await dispatchDeviceCommand({
+      action: 'windows',
+      target: values.target,
+      params,
+      timeoutMs: parseTimeoutMs(values.timeout),
+    });
+    printResult({
+      json: values.json,
+      data: res.data || {},
+      lines: [`Focused window: ${res.data?.title || values.title || values.id || pid}`],
+    });
+    return;
+  }
+
+  throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `Unknown windows subcommand "${sub}". Use list or focus.`);
+}
+
+export async function runShellCommand(args) {
+  const { values } = parseCommandArgs(args, {
+    cmd: { type: 'string' },
+    cwd: { type: 'string' },
+    shell: { type: 'string' },
+  });
+  if (values.help) {
+    process.stdout.write('Usage: omnipilot shell --cmd "<command>" [--cwd "<dir>"] [--shell <name>] [--target <dev>] [--timeout 30000] [--json]\n');
+    return;
+  }
+  if (!values.cmd) {
+    throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'shell requires --cmd.');
+  }
+
+  const timeoutMs = parseTimeoutMs(values.timeout, 30_000);
+  const params = {
+    command: values.cmd,
+    ...(values.cwd ? { cwd: values.cwd } : {}),
+    ...(values.shell ? { shell: values.shell } : {}),
+    timeoutMs,
+  };
+
+  const res = await dispatchDeviceCommand({
+    action: 'shell',
+    target: values.target,
+    params,
+    timeoutMs: timeoutMs + 5_000,
+  });
+
+  const data = res.data || {};
+  printResult({
+    json: values.json,
+    data,
+    lines: [
+      `Exit code: ${data.exitCode ?? 0}`,
+      ...(data.stdout ? [data.stdout.trimEnd()] : []),
+      ...(data.stderr ? [`stderr: ${data.stderr.trimEnd()}`] : []),
+    ],
+  });
+}
+
+export async function runDevicesCommand(args) {
+  const { values } = parseCommandArgs(args, {});
+  if (values.help) {
+    process.stdout.write('Usage: omnipilot devices [--json]\n');
+    return;
+  }
+
+  const res = await sendIpcCommand({
+    action: 'daemon.devices',
+    timeoutMs: parseTimeoutMs(values.timeout),
+  });
+  if (!res.ok) {
+    const err = res.error || { code: ERROR_CODES.ERR_INTERNAL, message: 'Failed to query connected devices.' };
+    throw new ProtocolError(err.code, err.message);
+  }
+
+  const devices = Array.isArray(res.data?.devices) ? res.data.devices : [];
+  printResult({
+    json: values.json,
+    data: res.data,
+    lines: devices.length === 0
+      ? ['No devices currently connected.']
+      : devices.map((d) => `${d.deviceId}  [${d.platform || 'android'}]  ${d.deviceName}${d.latencyMs != null ? ` (${d.latencyMs}ms)` : ''}`),
+  });
+}
+
+export async function runPairCommand(args) {
+  const { values } = parseCommandArgs(args, {});
+  if (values.help) {
+    process.stdout.write('Usage: omnipilot pair [--json]\n\nGenerate a new single-use pairing code and connect URL for another device.\n');
+    return;
+  }
+
+  const res = await sendIpcCommand({
+    action: 'daemon.pair',
+    timeoutMs: parseTimeoutMs(values.timeout),
+  });
+  if (!res.ok) {
+    const err = res.error || { code: ERROR_CODES.ERR_INTERNAL, message: 'Failed to issue pairing code.' };
+    throw new ProtocolError(err.code, err.message);
+  }
+
+  printResult({
+    json: values.json,
+    data: res.data,
+    lines: [
+      `Pairing code: ${res.data?.pairingCode}`,
+      `Connect URL:  ${res.data?.connectUrl}`,
     ],
   });
 }
@@ -127,7 +300,7 @@ export async function runDeviceInfoCommand(args) {
 export async function runStatusCommand(args) {
   const { values } = parseCommandArgs(args, {});
   if (values.help) {
-    process.stdout.write('Usage: droidpilot status [--json]\n');
+    process.stdout.write('Usage: omnipilot status [--json]\n');
     return;
   }
 
@@ -141,15 +314,17 @@ export async function runStatusCommand(args) {
   }
 
   const st = res.data;
-  const dev = st.connectedDevice;
+  const devices = Array.isArray(st.connectedDevices) ? st.connectedDevices : (st.connectedDevice ? [st.connectedDevice] : []);
   printResult({
     json: values.json,
     data: st,
     lines: [
       `Daemon running: yes (PID ${st.pid})`,
       `WebSocket:      ${st.wsHost}:${st.wsPort}`,
-      `Device:         ${dev ? `${dev.deviceName} (${dev.deviceId}, SDK ${dev.sdkInt ?? '?'})` : 'none connected'}`,
-      ...(dev?.latencyMs != null ? [`Latency:        ${dev.latencyMs}ms`] : []),
+      `Devices (${devices.length}):`,
+      ...(devices.length === 0
+        ? ['  none connected']
+        : devices.map((d) => `  - ${d.deviceName} (${d.deviceId}, ${d.platform || 'android'}${d.sdkInt ? ` SDK ${d.sdkInt}` : ''}${d.latencyMs != null ? `, ${d.latencyMs}ms` : ''})`)),
     ],
   });
 }
@@ -157,7 +332,7 @@ export async function runStatusCommand(args) {
 export async function runStopCommand(args) {
   const { values } = parseCommandArgs(args, {});
   if (values.help) {
-    process.stdout.write('Usage: droidpilot stop [--json]\n');
+    process.stdout.write('Usage: omnipilot stop [--json]\n');
     return;
   }
 
@@ -173,6 +348,6 @@ export async function runStopCommand(args) {
   printResult({
     json: values.json,
     data: res.data,
-    lines: [`Stopped DroidPilot daemon (PID ${res.data?.pid}).`],
+    lines: [`Stopped OmniPilot daemon (PID ${res.data?.pid}).`],
   });
 }

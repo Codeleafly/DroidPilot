@@ -45,16 +45,16 @@ export function verifyAuthHmac(secret, nonce, deviceId, serverTs, receivedHex) {
 }
 
 /**
- * Manages single-use pairing code verification, ephemeral session token rotation,
- * and failed-attempt rate-limit backoff.
+ * Manages single-use pairing codes, per-device ephemeral session token rotation,
+ * and failed-attempt rate-limit backoff for multi-device sessions.
  */
 export class AuthManager {
   constructor({ pairingCode = generatePairingCode(), maxChallengeAgeSec = 15 } = {}) {
-    this.pairingCode = pairingCode;
-    this.pairingCodeUsed = false;
-    this.sessionToken = null;
-    this.sessionSecret = null;
-    this.pairedDeviceId = null;
+    this.activePairingCodes = new Set();
+    if (pairingCode) {
+      this.activePairingCodes.add(pairingCode);
+    }
+    this.pairedDevices = new Map();
     this.maxChallengeAgeSec = maxChallengeAgeSec;
     this.failedAttempts = 0;
     this.blockedUntilMs = 0;
@@ -69,8 +69,22 @@ export class AuthManager {
     }
   }
 
+  /**
+   * Issues a new single-use pairing code (for adding another device while running).
+   */
+  issuePairingCode() {
+    const code = generatePairingCode();
+    this.activePairingCodes.add(code);
+    return code;
+  }
+
   getPairingCode() {
-    return this.pairingCodeUsed ? null : this.pairingCode;
+    const next = this.activePairingCodes.values().next();
+    return next.done ? null : next.value;
+  }
+
+  getAvailablePairingCount() {
+    return this.activePairingCodes.size;
   }
 
   createChallenge(nowSec = Math.floor(Date.now() / 1000)) {
@@ -117,11 +131,11 @@ export class AuthManager {
       return this.#recordFailure(nowMs, 'Authentication challenge expired.');
     }
 
-    // Check active session secret first for seamless reconnects of the paired device
+    // 1. Check existing paired device session secret for seamless reconnects
+    const existingSession = this.pairedDevices.get(response.deviceId);
     if (
-      this.sessionSecret &&
-      this.pairedDeviceId === response.deviceId &&
-      verifyAuthHmac(this.sessionSecret, challenge.nonce, response.deviceId, challenge.serverTs, response.hmac)
+      existingSession &&
+      verifyAuthHmac(existingSession.sessionSecret, challenge.nonce, response.deviceId, challenge.serverTs, response.hmac)
     ) {
       this.#markNonceUsed(challenge.nonce);
       this.failedAttempts = 0;
@@ -129,30 +143,29 @@ export class AuthManager {
       return {
         ok: true,
         reauthenticated: true,
-        sessionToken: this.sessionToken,
+        sessionToken: existingSession.sessionToken,
       };
     }
 
-    // Check single-use pairing code if not yet consumed
-    if (
-      !this.pairingCodeUsed &&
-      verifyAuthHmac(this.pairingCode, challenge.nonce, response.deviceId, challenge.serverTs, response.hmac)
-    ) {
-      this.#markNonceUsed(challenge.nonce);
-      this.pairingCodeUsed = true;
-      this.pairedDeviceId = response.deviceId;
-      this.sessionToken = generateSessionToken();
-      this.sessionSecret = deriveSessionSecret(this.sessionToken);
-      this.failedAttempts = 0;
-      this.blockedUntilMs = 0;
-      return {
-        ok: true,
-        reauthenticated: false,
-        sessionToken: this.sessionToken,
-      };
+    // 2. Check active single-use pairing codes
+    for (const candidateCode of this.activePairingCodes) {
+      if (verifyAuthHmac(candidateCode, challenge.nonce, response.deviceId, challenge.serverTs, response.hmac)) {
+        this.#markNonceUsed(challenge.nonce);
+        this.activePairingCodes.delete(candidateCode);
+        const sessionToken = generateSessionToken();
+        const sessionSecret = deriveSessionSecret(sessionToken);
+        this.pairedDevices.set(response.deviceId, { sessionToken, sessionSecret });
+        this.failedAttempts = 0;
+        this.blockedUntilMs = 0;
+        return {
+          ok: true,
+          reauthenticated: false,
+          sessionToken,
+        };
+      }
     }
 
-    const reason = this.pairingCodeUsed
+    const reason = this.activePairingCodes.size === 0
       ? 'Invalid session credentials or pairing code already consumed.'
       : 'Invalid HMAC signature.';
     return this.#recordFailure(nowMs, reason);

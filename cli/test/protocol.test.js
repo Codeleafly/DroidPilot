@@ -6,6 +6,7 @@ import {
   ProtocolError,
   decodeBinaryFrame,
   encodeBinaryFrame,
+  parseKeyCombo,
   validateCommandParams,
   validateIpcRequest,
   validateWsMessage,
@@ -45,8 +46,13 @@ test('decodeBinaryFrame rejects truncated or malformed metadata frames', () => {
   assert.throws(() => decodeBinaryFrame(badJson), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
 });
 
-test('validateCommandParams validates core and gaming commands cleanly', () => {
+test('validateCommandParams validates core, desktop, keyboard combo, and gaming commands cleanly', () => {
   assert.doesNotThrow(() => validateCommandParams('tap', { x: 100, y: 200, human: true, jitter: 5 }));
+  assert.doesNotThrow(() => validateCommandParams('click', { x: 400, y: 300, button: 'right', clicks: 2, human: true }));
+  assert.doesNotThrow(() => validateCommandParams('move', { x: 800, y: 600, durationMs: 250, human: true, curve: 30 }));
+  assert.doesNotThrow(() => validateCommandParams('move', { waypoints: [[100, 100], [300, 200], [500, 250]], durationMs: 300 }));
+  assert.doesNotThrow(() => validateCommandParams('scroll', { x: 500, y: 500, direction: 'down', amount: 5, human: true }));
+  assert.doesNotThrow(() => validateCommandParams('scroll', { dx: -2, dy: 4 }));
   assert.doesNotThrow(() => validateCommandParams('long_press', { x: 100, y: 200, durationMs: 650, human: true, jitter: 3 }));
   assert.doesNotThrow(() => validateCommandParams('swipe', { x1: 100, y1: 1500, x2: 100, y2: 500, durationMs: 320, human: true, curve: -45, jitter: 4 }));
   assert.doesNotThrow(() => validateCommandParams('pinch', { x: 540, y: 1200, scale: 1.5, spread: 250, durationMs: 350 }));
@@ -80,11 +86,14 @@ test('validateCommandParams validates core and gaming commands cleanly', () => {
     validateCommandParams('combo', {
       steps: [
         { type: 'tap', x: 500, y: 500 },
+        { type: 'click', x: 550, y: 520, button: 'right', clicks: 1 },
+        { type: 'move', x: 700, y: 400, durationMs: 150, human: true },
+        { type: 'scroll', direction: 'down', amount: 3 },
         { type: 'wait', durationMs: 100 },
         { type: 'swipe', x1: 200, y1: 1000, x2: 200, y2: 400, curve: 30 },
         { type: 'multi_tap', points: [[100, 100], [200, 200]] },
         { type: 'joystick', x: 240, y: 1800, angle: 45, distance: 120, holdMs: 300 },
-        { type: 'key', key: 'DPAD_CENTER' },
+        { type: 'key', key: 'CTRL+W' },
       ],
     }),
   );
@@ -92,15 +101,29 @@ test('validateCommandParams validates core and gaming commands cleanly', () => {
   for (const key of ALLOWED_KEYS) {
     assert.doesNotThrow(() => validateCommandParams('key', { key: key.toLowerCase() }));
   }
+  assert.deepEqual(parseKeyCombo('ctrl+shift+w'), { canonical: 'CTRL+SHIFT+W', tokens: ['CTRL', 'SHIFT', 'W'] });
+  assert.deepEqual(parseKeyCombo('cmd+space'), { canonical: 'META+SPACE', tokens: ['META', 'SPACE'] });
+  assert.doesNotThrow(() => validateCommandParams('key', { key: 'ALT+F4', action: 'press', repeat: 2, human: true }));
+  assert.doesNotThrow(() => validateCommandParams('launch', { app: 'notepad.exe', args: ['readme.txt'] }));
+  assert.doesNotThrow(() => validateCommandParams('windows', { action: 'list' }));
+  assert.doesNotThrow(() => validateCommandParams('windows', { action: 'focus', title: 'Notepad' }));
+  assert.doesNotThrow(() => validateCommandParams('shell', { command: 'echo hello', timeoutMs: 5000 }));
   assert.doesNotThrow(() => validateCommandParams('clipboard', { action: 'set', text: 'hello' }));
 });
 
-test('validateCommandParams rejects invalid inputs and enforces gaming bounds', () => {
+test('validateCommandParams rejects invalid inputs and enforces desktop/gaming bounds', () => {
   assert.throws(() => validateCommandParams('bogus', {}), (err) => err.code === ERROR_CODES.ERR_UNKNOWN_COMMAND);
   assert.throws(() => validateCommandParams('tap', { x: -5, y: 10 }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
+  assert.throws(() => validateCommandParams('click', { x: 10, y: 10, button: 'thumb' }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
+  assert.throws(() => validateCommandParams('move', { x: 10, y: 10, waypoints: [[1, 2]] }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
+  assert.throws(() => validateCommandParams('scroll', { direction: 'diagonal' }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
   assert.throws(() => validateCommandParams('tap', { x: 10, y: 10, jitter: 250 }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
   assert.throws(() => validateCommandParams('swipe', { x1: 1, y1: 1, x2: 2, y2: 2, curve: 5000 }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
   assert.throws(() => validateCommandParams('key', { key: 'ALT_F4' }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
+  assert.throws(() => validateCommandParams('key', { key: 'CTRL+' }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
+  assert.throws(() => validateCommandParams('key', { key: 'CTRL+A+B' }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
+  assert.throws(() => validateCommandParams('windows', { action: 'focus' }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
+  assert.throws(() => validateCommandParams('shell', { command: '   ' }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
   assert.throws(() => validateCommandParams('type', { text: 'hi', mode: 'telepathy' }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
   assert.throws(() => validateCommandParams('type', { text: 'hi', delayMs: 5000 }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
   assert.throws(() => validateCommandParams('audio', { durationSec: 99 }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
@@ -184,13 +207,16 @@ test('validateCommandParams rejects invalid inputs and enforces gaming bounds', 
 
 test('validateWsMessage and validateIpcRequest validate shapes cleanly', () => {
   assert.doesNotThrow(() => validateWsMessage({ type: 'cmd_response', id: '1', ok: true, data: {} }));
+  assert.doesNotThrow(() => validateWsMessage({ type: 'auth_response', deviceId: 'w1', hmac: 'a'.repeat(64), platform: 'windows' }));
+  assert.throws(() => validateWsMessage({ type: 'auth_response', deviceId: 'w1', hmac: 'a'.repeat(64), platform: 'plan9' }), ProtocolError);
   assert.throws(() => validateWsMessage({ type: 'unknown' }), ProtocolError);
   assert.doesNotThrow(() => validateIpcRequest({ token: 'tok', action: 'daemon.status' }));
+  assert.doesNotThrow(() => validateIpcRequest({ token: 'tok', action: 'daemon.devices' }));
+  assert.doesNotThrow(() => validateIpcRequest({ token: 'tok', action: 'daemon.pair' }));
   assert.throws(() => validateIpcRequest({ token: '', action: 'daemon.status' }), ProtocolError);
 });
 
 test('gesture segments enforce continuation completeness and reject sentinel ids', () => {
-  // Uncontinued willContinue stroke in segment 0 must be rejected
   assert.throws(
     () =>
       validateCommandParams('gesture', {
@@ -202,7 +228,6 @@ test('gesture segments enforce continuation completeness and reject sentinel ids
     (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD,
   );
 
-  // Reserved __anonymous__ id rejected
   assert.throws(
     () =>
       validateCommandParams('gesture', {
@@ -214,7 +239,6 @@ test('gesture segments enforce continuation completeness and reject sentinel ids
     (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD,
   );
 
-  // Valid single-stroke anonymous continuation succeeds
   assert.doesNotThrow(() =>
     validateCommandParams('gesture', {
       segments: [
@@ -224,7 +248,6 @@ test('gesture segments enforce continuation completeness and reject sentinel ids
     }),
   );
 
-  // Anonymous willContinue followed by 2 strokes cannot auto-continue safely -> rejected
   assert.throws(
     () =>
       validateCommandParams('gesture', {
@@ -236,7 +259,6 @@ test('gesture segments enforce continuation completeness and reject sentinel ids
     (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD,
   );
 
-  // Invalid key inside combo steps rejected
   assert.throws(
     () => validateCommandParams('combo', { steps: [{ type: 'key', key: 'INVALID_KEY' }] }),
     (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD,

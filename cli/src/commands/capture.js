@@ -16,46 +16,49 @@ import {
   sanitizeBaseName,
 } from './helpers.js';
 
-export const SCREENSHOT_HELP = `Usage: droidpilot screenshot [options]
+export const SCREENSHOT_HELP = `Usage: omnipilot screenshot [options]
 
-Capture device screen PNG and paired Accessibility UI coordinate map.
+Capture device screen PNG and paired UI coordinate map.
 
 Options:
-  --out-dir <path>                        Output directory (default: ./screenshots_droidC)
-  --name <prefix>                         Base filename without extension
-  --no-ui                                 Skip Accessibility UI hierarchy dump
-  --method <auto|accessibility|projection> Capture backend (default: auto)
-  --timeout <ms>                          Command timeout in ms (default: 15000)
-  --json                                  Print machine-readable JSON output
-  -h, --help                              Show this help message
+  --target <id|platform|name>                 Target device when multiple are connected
+  --out-dir <path>                            Output directory (default: ./screenshots_omniC)
+  --name <prefix>                             Base filename without extension
+  --no-ui                                     Skip UI hierarchy dump
+  --method <auto|accessibility|projection|desktop>  Capture backend (default: auto)
+  --timeout <ms>                              Command timeout in ms (default: 15000)
+  --json                                      Print machine-readable JSON output
+  -h, --help                                  Show this help message
 `;
 
-export const UI_TREE_HELP = `Usage: droidpilot ui-tree [options]
+export const UI_TREE_HELP = `Usage: omnipilot ui-tree [options]
 
-Dump current Accessibility UI element tree with exact bounds and center coordinates.
+Dump current UI element tree with exact bounds and center coordinates.
 
 Options:
-  --out-dir <path>    Output directory (default: ./screenshots_droidC)
-  --name <prefix>     Base filename without extension
-  --stdout            Write full UI JSON directly to stdout
-  --include-all       Include non-interactive layout container nodes
-  --timeout <ms>      Command timeout in ms (default: 15000)
-  --json              Print machine-readable JSON output
-  -h, --help          Show this help message
+  --target <id|platform|name>  Target device when multiple are connected
+  --out-dir <path>             Output directory (default: ./screenshots_omniC)
+  --name <prefix>              Base filename without extension
+  --stdout                     Write full UI JSON directly to stdout
+  --include-all                Include non-interactive layout container nodes
+  --timeout <ms>               Command timeout in ms (default: 15000)
+  --json                       Print machine-readable JSON output
+  -h, --help                   Show this help message
 `;
 
-export const AUDIO_HELP = `Usage: droidpilot audio [options]
+export const AUDIO_HELP = `Usage: omnipilot audio [options]
 
-Record internal playback audio (Android 10+) or microphone clip as WAV.
+Record internal system playback audio or microphone clip as WAV.
 
 Options:
-  --duration <1..60>       Recording duration in seconds (default: 5)
-  --source <internal|mic>  Audio source (default: internal)
-  --out-dir <path>         Output directory (default: ./audio_droidC)
-  --name <prefix>          Base filename without extension
-  --timeout <ms>           Command timeout in ms
-  --json                   Print machine-readable JSON output
-  -h, --help               Show this help message
+  --target <id|platform|name>  Target device when multiple are connected
+  --duration <1..60>           Recording duration in seconds (default: 5)
+  --source <internal|mic>      Audio source (default: internal)
+  --out-dir <path>             Output directory (default: ./audio_omniC)
+  --name <prefix>              Base filename without extension
+  --timeout <ms>               Command timeout in ms
+  --json                       Print machine-readable JSON output
+  -h, --help                   Show this help message
 `;
 
 export async function runScreenshotCommand(args) {
@@ -78,6 +81,7 @@ export async function runScreenshotCommand(args) {
   const timeoutMs = parseTimeoutMs(values.timeout);
   const res = await dispatchDeviceCommand({
     action: 'screenshot',
+    target: values.target,
     params: {
       includeUi: !values['no-ui'],
       method: values.method,
@@ -103,6 +107,7 @@ export async function runScreenshotCommand(args) {
     timestamp: res.data?.timestamp || new Date().toISOString(),
     screen: res.data?.screen || null,
     activePackage: res.data?.activePackage || null,
+    activeWindow: res.data?.activeWindow || null,
     screenshotFile: pngName,
     captureMethod: res.data?.captureMethod || values.method,
     elementCount: elements.length,
@@ -120,6 +125,7 @@ export async function runScreenshotCommand(args) {
       element_count: elements.length,
       screen: uiPayload.screen,
       active_package: uiPayload.activePackage,
+      active_window: uiPayload.activeWindow,
       capture_method: uiPayload.captureMethod,
       bytes: res.binary.length,
     },
@@ -147,6 +153,7 @@ export async function runUiTreeCommand(args) {
   const params = values['include-all'] ? { includeAll: true } : {};
   const res = await dispatchDeviceCommand({
     action: 'ui_tree',
+    target: values.target,
     params,
     timeoutMs,
   });
@@ -156,6 +163,7 @@ export async function runUiTreeCommand(args) {
     timestamp: res.data?.timestamp || new Date().toISOString(),
     screen: res.data?.screen || null,
     activePackage: res.data?.activePackage || null,
+    activeWindow: res.data?.activeWindow || null,
     elementCount: elements.length,
     elements,
   };
@@ -207,6 +215,7 @@ export async function runAudioCommand(args) {
   const timeoutMs = parseTimeoutMs(values.timeout, Math.max(15_000, durationSec * 1000 + 10_000));
   const res = await dispatchDeviceCommand({
     action: 'audio',
+    target: values.target,
     params: {
       durationSec,
       source: values.source,
@@ -238,7 +247,7 @@ export async function runAudioCommand(args) {
     },
     lines: [
       `Audio saved: ${wavPath} (${res.binary.length} bytes, ${durationSec}s ${values.source})`,
-      ...(warning ? ['Warning: Captured stream appears silent (target app may block AudioPlaybackCapture / DRM).'] : []),
+      ...(warning ? ['Warning: Captured stream appears silent (target app may block internal playback capture / DRM).'] : []),
     ],
   });
 }
