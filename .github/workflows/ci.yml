@@ -80,6 +80,7 @@ jobs:
           fi
 
       - name: Run Go vet, tests, and build desktop agent
+        shell: bash
         working-directory: desktop
         run: |
           go vet ./...
