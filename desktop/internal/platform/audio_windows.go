@@ -50,6 +50,10 @@ type winWaveFormatEx struct {
 	CbSize          uint16
 }
 
+// winWaveFormatExPackedSize is C's sizeof(WAVEFORMATEX) under pshpack1 (18 bytes);
+// Go rounds unsafe.Sizeof(winWaveFormatEx{}) to 20 for 4-byte uint32 alignment.
+const winWaveFormatExPackedSize = unsafe.Offsetof(winWaveFormatEx{}.CbSize) + unsafe.Sizeof(winWaveFormatEx{}.CbSize)
+
 type winWaveHdr struct {
 	LpData          uintptr
 	DwBufferLength  uint32
@@ -205,7 +209,7 @@ func recordWasapiLoopback(ctx context.Context, durationSec int) (protocol.AudioC
 	defer procCoTaskMemFree.Call(fmtPtr)
 
 	var mixFmt winWaveFormatEx
-	copyMemory(unsafe.Pointer(&mixFmt), fmtPtr, unsafe.Sizeof(mixFmt))
+	copyMemory(unsafe.Pointer(&mixFmt), fmtPtr, winWaveFormatExPackedSize)
 	isFloat := mixFmt.WFormatTag == 3 // WAVE_FORMAT_IEEE_FLOAT
 	if mixFmt.WFormatTag == 0xFFFE {  // WAVE_FORMAT_EXTENSIBLE
 		var subFmt winGUID
