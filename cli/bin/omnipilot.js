@@ -3,6 +3,7 @@
 import { VERSION } from '../src/config.js';
 import { runAudioCommand, runScreenshotCommand, runUiTreeCommand } from '../src/commands/capture.js';
 import {
+  runBrowserCommand,
   runClipboardCommand,
   runDeviceInfoCommand,
   runDevicesCommand,
@@ -35,14 +36,14 @@ import { runServeCommand } from '../src/commands/serve.js';
 import { ERROR_CODES, ProtocolError } from '../src/protocol/schema.js';
 
 const MAIN_HELP = `OmniPilot CLI v${VERSION} (omnipilot / omnic)
-Zero-dependency cross-platform remote automation bridge (Android, Windows, Linux, macOS).
+Zero-dependency cross-platform remote automation bridge (Android, Windows, Linux, macOS, Browser).
 
 Usage: omnipilot <command> [options]
 
 Daemon & Multi-Device:
   serve              Start WebSocket + local IPC multi-device daemon
   pair               Issue a new single-use pairing URL for another device
-  devices            List all connected Android/Windows/Linux/macOS devices
+  devices            List all connected Android/Windows/Linux/macOS/Browser targets
   status             Show daemon status, connected devices, and latency
   stop               Gracefully shut down running daemon
 
@@ -71,17 +72,18 @@ Pointer, Touch & Gaming Input:
   key                Send keyboard key or combo (HOME, BACK, UP, F5, CTRL+W, ALT+TAB, ...)
   hotkey             Send keyboard combination shorthand (--keys CTRL+SHIFT+T)
 
-Apps, Windows, Shell & Files:
+Apps, Windows, Browser, Shell & Files:
   launch             Launch app by package, component, or desktop app name/path
   open-url           Open URL via OS default handler
-  windows            List or focus desktop windows (list | focus)
+  windows            List or focus desktop windows or browser tabs (list | focus)
+  browser            Control browser tabs, navigation, and gated page eval
   clipboard          Get or set device clipboard
   device-info        Show device hardware, OS, battery, and capabilities
   files              List, read, write, or mkdir on granted device storage
   shell              Execute command on desktop agent (requires --allow-shell on agent)
 
 Global Flags:
-  --target <dev>     Target device ID, platform (android|windows|linux|macos), or name
+  --target <dev>     Target device ID, platform (android|windows|linux|macos|browser), or name
   --json             Structured JSON output
   --timeout <ms>     Request timeout in milliseconds (default: 15000)
   -v, --version      Print CLI version
@@ -118,6 +120,7 @@ const COMMANDS = {
   launch: (args) => runLaunchCommand(args),
   'open-url': (args) => runOpenUrlCommand(args),
   windows: (args) => runWindowsCommand(args),
+  browser: (args) => runBrowserCommand(args),
   clipboard: (args) => runClipboardCommand(args),
   'device-info': (args) => runDeviceInfoCommand(args),
   files: (args) => runFilesCommand(args),
@@ -155,7 +158,7 @@ function wantsJsonFlag(argv) {
     '--jitter', '--curve', '--points', '--point', '--stagger-ms', '--hold-start-ms', '--hold-end-ms',
     '--angle', '--distance', '--dx', '--dy', '--waypoints', '--move-ms', '--hold-ms', '--buttons',
     '--spacing', '--radius', '--start-angle', '--count', '--interval-ms', '--duration-ms',
-    '--steps', '--mode', '--delay-ms',
+    '--steps', '--mode', '--delay-ms', '--tab-id', '--script',
   ]);
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];

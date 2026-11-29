@@ -18,7 +18,7 @@ export const ERROR_CODES = Object.freeze({
   ERR_INTERNAL: 'ERR_INTERNAL',
 });
 
-export const SUPPORTED_PLATFORMS = new Set(['android', 'windows', 'linux', 'macos']);
+export const SUPPORTED_PLATFORMS = new Set(['android', 'windows', 'linux', 'macos', 'browser']);
 
 export const WS_MESSAGE_TYPES = Object.freeze({
   AUTH_CHALLENGE: 'auth_challenge',
@@ -59,6 +59,7 @@ export const DEVICE_COMMANDS = new Set([
   'files.mkdir',
   'clipboard',
   'windows',
+  'browser',
   'shell',
   'device_info',
 ]);
@@ -187,7 +188,8 @@ export const KEY_ACTIONS = new Set(['press', 'down', 'up']);
 export const SCROLL_DIRECTIONS = new Set(['up', 'down', 'left', 'right']);
 export const TYPE_MODES = new Set(['auto', 'paste', 'step']);
 export const COMBO_STEP_TYPES = new Set(['tap', 'click', 'move', 'scroll', 'swipe', 'multi_tap', 'wait', 'key', 'joystick', 'type']);
-export const SCREENSHOT_METHODS = new Set(['auto', 'accessibility', 'projection', 'desktop']);
+export const SCREENSHOT_METHODS = new Set(['auto', 'accessibility', 'projection', 'desktop', 'browser']);
+export const BROWSER_ACTIONS = new Set(['tabs', 'new-tab', 'close-tab', 'back', 'forward', 'reload', 'eval']);
 export const AUDIO_SOURCES = new Set(['internal', 'mic']);
 export const MAX_BINARY_META_BYTES = 1024 * 1024;
 export const MAX_COMBO_STEPS = 50;
@@ -362,6 +364,20 @@ function assertPointList(points, name, { minPoints = 1, maxPoints = 500 } = {}) 
     ) {
       throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `"${name}" contains invalid [x, y] point.`);
     }
+  }
+}
+
+function assertValidUrl(rawUrl, fieldName = 'url') {
+  if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0) {
+    throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `Requires non-empty "${fieldName}".`);
+  }
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (!parsed.protocol) {
+      throw new Error('missing scheme');
+    }
+  } catch {
+    throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `Invalid URL "${rawUrl}". Include a scheme such as https://`);
   }
 }
 
@@ -936,16 +952,29 @@ export function validateCommandParams(command, params = {}) {
       break;
     }
     case 'open_url': {
-      if (typeof params.url !== 'string' || params.url.trim().length === 0) {
-        throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'open_url requires non-empty "url".');
+      assertValidUrl(params.url, 'url');
+      break;
+    }
+    case 'browser': {
+      if (typeof params.action !== 'string' || !BROWSER_ACTIONS.has(params.action)) {
+        throw new ProtocolError(
+          ERROR_CODES.ERR_INVALID_PAYLOAD,
+          `browser action must be one of: ${Array.from(BROWSER_ACTIONS).join(', ')}.`,
+        );
       }
-      try {
-        const parsed = new URL(params.url.trim());
-        if (!parsed.protocol) {
-          throw new Error('missing scheme');
+      if (params.tabId !== undefined) {
+        assertInt(params.tabId, 'tabId', 1, 2_147_483_647);
+      }
+      if (params.action === 'new-tab' && params.url !== undefined) {
+        assertValidUrl(params.url, 'url');
+      }
+      if (params.action === 'eval') {
+        if (typeof params.script !== 'string' || params.script.trim().length === 0) {
+          throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'browser eval requires non-empty "script".');
         }
-      } catch {
-        throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `Invalid URL "${params.url}". Include a scheme such as https://`);
+        if (params.script.length > 256_000) {
+          throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'browser eval "script" exceeds 256000 characters.');
+        }
       }
       break;
     }

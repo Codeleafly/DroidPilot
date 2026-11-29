@@ -195,7 +195,7 @@ export class PilotWsServer extends EventEmitter {
 
     const lower = trimmed.toLowerCase();
 
-    // 2. Exact platform match (android, windows, linux, macos)
+    // 2. Exact platform match (android, windows, linux, macos, browser)
     const byPlatform = live.filter((s) => (s.platform || '').toLowerCase() === lower);
     if (byPlatform.length === 1) return { ok: true, session: byPlatform[0] };
     if (byPlatform.length > 1) {

@@ -2,8 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   ALLOWED_KEYS,
+  BROWSER_ACTIONS,
   ERROR_CODES,
   ProtocolError,
+  SCREENSHOT_METHODS,
+  SUPPORTED_PLATFORMS,
   decodeBinaryFrame,
   encodeBinaryFrame,
   parseKeyCombo,
@@ -307,4 +310,32 @@ test('supports swipe holds, pinch/type human flags, combo type step & repeat, an
   assert.doesNotThrow(() =>
     validateWsMessage({ type: 'auth_response', deviceId: 'mac-mini', hmac: 'b'.repeat(64), platform: 'macos' }),
   );
+});
+
+test('supports browser platform, browser screenshot method, and browser command schemas', () => {
+  assert.equal(SUPPORTED_PLATFORMS.has('browser'), true);
+  assert.equal(SCREENSHOT_METHODS.has('browser'), true);
+  assert.deepEqual(
+    Array.from(BROWSER_ACTIONS),
+    ['tabs', 'new-tab', 'close-tab', 'back', 'forward', 'reload', 'eval'],
+  );
+
+  assert.doesNotThrow(() =>
+    validateWsMessage({ type: 'auth_response', deviceId: 'chrome-1', hmac: 'c'.repeat(64), platform: 'browser' }),
+  );
+  assert.doesNotThrow(() => validateCommandParams('screenshot', { method: 'browser', includeUi: true }));
+
+  assert.doesNotThrow(() => validateCommandParams('browser', { action: 'tabs' }));
+  assert.doesNotThrow(() => validateCommandParams('browser', { action: 'new-tab' }));
+  assert.doesNotThrow(() => validateCommandParams('browser', { action: 'new-tab', url: 'https://example.com' }));
+  assert.doesNotThrow(() => validateCommandParams('browser', { action: 'close-tab', tabId: 42 }));
+  assert.doesNotThrow(() => validateCommandParams('browser', { action: 'back' }));
+  assert.doesNotThrow(() => validateCommandParams('browser', { action: 'forward', tabId: 7 }));
+  assert.doesNotThrow(() => validateCommandParams('browser', { action: 'reload' }));
+  assert.doesNotThrow(() => validateCommandParams('browser', { action: 'eval', script: 'document.title', tabId: 7 }));
+
+  assert.throws(() => validateCommandParams('browser', { action: 'cookies' }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
+  assert.throws(() => validateCommandParams('browser', { action: 'new-tab', url: 'example.com' }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
+  assert.throws(() => validateCommandParams('browser', { action: 'eval', script: '   ' }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
+  assert.throws(() => validateCommandParams('browser', { action: 'close-tab', tabId: 0 }), (err) => err.code === ERROR_CODES.ERR_INVALID_PAYLOAD);
 });

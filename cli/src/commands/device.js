@@ -204,6 +204,164 @@ export async function runWindowsCommand(args) {
   throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `Unknown windows subcommand "${sub}". Use list or focus.`);
 }
 
+const BROWSER_HELP = `Usage: omnipilot browser <tabs|new-tab|close-tab|back|forward|reload|eval> [options]
+
+Subcommands:
+  tabs       List open browser tabs across windows
+  new-tab    Open a new browser tab [--url "<url>"]
+  close-tab  Close active tab or [--tab-id <int>]
+  back       Navigate active tab or [--tab-id <int>] back in history
+  forward    Navigate active tab or [--tab-id <int>] forward in history
+  reload     Reload active tab or [--tab-id <int>]
+  eval       Evaluate JS in tab (requires extension opt-in) --script "<js>" [--tab-id <int>]
+`;
+
+const BROWSER_TAB_ACTIONS = {
+  'close-tab': {
+    usage: 'Usage: omnipilot browser close-tab [--tab-id <int>] [--target <dev>] [--json]\n',
+    formatLine: (data, tabId) => `Closed tab [${data.closedTabId ?? tabId ?? 'active'}]`,
+  },
+  back: {
+    usage: 'Usage: omnipilot browser back [--tab-id <int>] [--target <dev>] [--json]\n',
+    formatLine: (data, tabId) => `Navigated back in tab [${data.tabId ?? tabId ?? 'active'}]`,
+  },
+  forward: {
+    usage: 'Usage: omnipilot browser forward [--tab-id <int>] [--target <dev>] [--json]\n',
+    formatLine: (data, tabId) => `Navigated forward in tab [${data.tabId ?? tabId ?? 'active'}]`,
+  },
+  reload: {
+    usage: 'Usage: omnipilot browser reload [--tab-id <int>] [--target <dev>] [--json]\n',
+    formatLine: (data, tabId) => `Reloaded tab [${data.tabId ?? tabId ?? 'active'}]`,
+  },
+};
+
+export async function runBrowserCommand(args) {
+  if (args.length === 0 || args[0] === '--help' || args[0] === '-h') {
+    process.stdout.write(BROWSER_HELP);
+    return;
+  }
+
+  const [sub, ...rest] = args;
+
+  if (sub === 'tabs') {
+    const { values } = parseCommandArgs(rest, {});
+    if (values.help) {
+      process.stdout.write('Usage: omnipilot browser tabs [--target <dev>] [--json]\n');
+      return;
+    }
+    const res = await dispatchDeviceCommand({
+      action: 'browser',
+      target: values.target,
+      params: { action: 'tabs' },
+      timeoutMs: parseTimeoutMs(values.timeout),
+    });
+    const tabs = Array.isArray(res.data?.tabs) ? res.data.tabs : [];
+    printResult({
+      json: values.json,
+      data: res.data || { tabs },
+      lines: tabs.length === 0
+        ? ['No open browser tabs.']
+        : tabs.map((t) => `${t.active ? '*' : ' '} [${t.id}] win=${t.windowId ?? '?'}  ${t.title || '(untitled)'}  ${t.url || ''}`),
+    });
+    return;
+  }
+
+  if (sub === 'new-tab') {
+    const { values } = parseCommandArgs(rest, {
+      url: { type: 'string' },
+    });
+    if (values.help) {
+      process.stdout.write('Usage: omnipilot browser new-tab [--url "<url>"] [--target <dev>] [--json]\n');
+      return;
+    }
+    const params = {
+      action: 'new-tab',
+      ...(values.url !== undefined ? { url: values.url } : {}),
+    };
+    const res = await dispatchDeviceCommand({
+      action: 'browser',
+      target: values.target,
+      params,
+      timeoutMs: parseTimeoutMs(values.timeout),
+    });
+    printResult({
+      json: values.json,
+      data: res.data || {},
+      lines: [`Opened tab${res.data?.tab?.id ? ` [${res.data.tab.id}]` : ''}${values.url ? `: ${values.url}` : ''}`],
+    });
+    return;
+  }
+
+  if (Object.hasOwn(BROWSER_TAB_ACTIONS, sub)) {
+    const spec = BROWSER_TAB_ACTIONS[sub];
+    const { values } = parseCommandArgs(rest, {
+      'tab-id': { type: 'string' },
+    });
+    if (values.help) {
+      process.stdout.write(spec.usage);
+      return;
+    }
+    const tabId = parseIntOpt(values['tab-id'], 'tab-id', { min: 1, max: 2_147_483_647 });
+    const params = {
+      action: sub,
+      ...(tabId !== undefined ? { tabId } : {}),
+    };
+    const res = await dispatchDeviceCommand({
+      action: 'browser',
+      target: values.target,
+      params,
+      timeoutMs: parseTimeoutMs(values.timeout),
+    });
+    printResult({
+      json: values.json,
+      data: res.data || {},
+      lines: [spec.formatLine(res.data || {}, tabId)],
+    });
+    return;
+  }
+
+  if (sub === 'eval') {
+    const { values } = parseCommandArgs(rest, {
+      script: { type: 'string' },
+      'tab-id': { type: 'string' },
+    });
+    if (values.help) {
+      process.stdout.write('Usage: omnipilot browser eval --script "<js>" [--tab-id <int>] [--target <dev>] [--json]\n');
+      return;
+    }
+    if (values.script === undefined || values.script.trim().length === 0) {
+      throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'browser eval requires non-empty --script.');
+    }
+    const tabId = parseIntOpt(values['tab-id'], 'tab-id', { min: 1, max: 2_147_483_647 });
+    const params = {
+      action: 'eval',
+      script: values.script,
+      ...(tabId !== undefined ? { tabId } : {}),
+    };
+    const res = await dispatchDeviceCommand({
+      action: 'browser',
+      target: values.target,
+      params,
+      timeoutMs: parseTimeoutMs(values.timeout),
+    });
+    const resultVal = res.data?.result;
+    const formatted = resultVal === undefined
+      ? 'undefined'
+      : (typeof resultVal === 'string' ? resultVal : JSON.stringify(resultVal));
+    printResult({
+      json: values.json,
+      data: res.data || {},
+      lines: [`Eval result: ${formatted}`],
+    });
+    return;
+  }
+
+  throw new ProtocolError(
+    ERROR_CODES.ERR_INVALID_PAYLOAD,
+    `Unknown browser subcommand "${sub}". Use tabs, new-tab, close-tab, back, forward, reload, or eval.`,
+  );
+}
+
 export async function runShellCommand(args) {
   const { values } = parseCommandArgs(args, {
     cmd: { type: 'string' },

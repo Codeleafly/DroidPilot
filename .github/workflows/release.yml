@@ -18,11 +18,12 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Verify CLI
+      - name: Verify CLI and Browser Extension
         run: |
           node -e 'const pkg = JSON.parse(require("fs").readFileSync("cli/package.json", "utf8")); if (Object.keys(pkg.dependencies || {}).length !== 0) process.exit(1);'
-          find cli -name "*.js" -print0 | xargs -0 -n1 node --check
-          find cli/test -name "*.test.js" -print0 | xargs -0 node --test
+          node -e 'const m = JSON.parse(require("fs").readFileSync("extension/manifest.json", "utf8")); if (m.manifest_version !== 3 || m.background?.type !== "module") process.exit(1);'
+          find cli extension -name "*.js" -print0 | xargs -0 -n1 node --check
+          find cli/test extension/test -name "*.test.js" -print0 | xargs -0 node --test
           node cli/bin/omnipilot.js --help && node cli/bin/omnipilot.js --version
 
       - uses: actions/setup-java@v4
@@ -152,6 +153,7 @@ jobs:
           cp android/app/build/outputs/apk/github/release/*.apk dist/
           cp android/app/build/outputs/bundle/playRelease/*.aab dist/
           tar -czf "dist/omnipilot-cli-${{ github.ref_name }}.tar.gz" -C cli .
+          (cd extension && zip -r "../dist/omnipilot-browser-extension-${{ github.ref_name }}.zip" . -x "test/*")
           (cd dist && sha256sum * > SHA256SUMS.txt)
           ls -la dist
 

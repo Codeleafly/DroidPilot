@@ -620,3 +620,183 @@ test('authenticates macos platform session and routes drag, type --human, pinch 
   assert.equal(recorded[3].params.repeat, 2);
   assert.equal(recorded[3].params.steps[0].type, 'type');
 });
+
+test('authenticates browser platform session and routes screenshot, browser subcommands, and gated eval', async (t) => {
+  const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'omnipilot-browser-e2e-'));
+  const stateDir = path.join(workDir, '.state');
+  t.after(async () => {
+    await fs.rm(workDir, { recursive: true, force: true });
+  });
+
+  const daemon = await startDaemonInstance({
+    host: '127.0.0.1',
+    port: 0,
+    stateDir,
+    heartbeatIntervalMs: 0,
+  });
+  t.after(async () => {
+    await daemon.stop('test_cleanup');
+  });
+
+  const fakePng = Buffer.from(
+    '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360606060000000050001a5f645400000000049454e44ae426082',
+    'hex',
+  );
+  const recorded = [];
+  let evalAllowed = false;
+
+  const browserClient = await connectMockClient(daemon.smartUrl, {
+    deviceId: 'chrome-ext-1',
+    deviceName: 'Chrome (Linux)',
+    platform: 'browser',
+    osVersion: 'Linux',
+    sdkInt: null,
+    capabilities: ['screenshot', 'ui_tree', 'click', 'type', 'key', 'browser', 'windows', 'clipboard'],
+    handler: async ({ msg, sendText, sendBinary }) => {
+      recorded.push({ command: msg.command, params: msg.params });
+
+      if (msg.command === 'screenshot') {
+        const sha256 = crypto.createHash('sha256').update(fakePng).digest('hex');
+        sendBinary(
+          { id: msg.id, kind: 'screenshot', mime: 'image/png', chunkIndex: 0, totalChunks: 1, sha256 },
+          fakePng,
+        );
+        sendText({
+          type: 'cmd_response',
+          id: msg.id,
+          ok: true,
+          data: {
+            timestamp: '2026-11-29T09:00:00.000Z',
+            screen: { width: 1280, height: 720, densityDpi: 96, rotation: 0 },
+            activePackage: 'https://example.com',
+            activeWindow: 'Example Domain',
+            captureMethod: 'browser',
+            hasBinary: true,
+            totalChunks: 1,
+            sha256,
+            elements: [
+              {
+                index: 0,
+                text: 'More information...',
+                contentDesc: '',
+                resourceId: 'a',
+                className: 'a',
+                bounds: { left: 10, top: 20, right: 180, bottom: 45 },
+                center: { x: 95, y: 32 },
+                clickable: true,
+                longClickable: true,
+                editable: false,
+                scrollable: false,
+                checkable: false,
+                checked: false,
+                focused: false,
+                enabled: true,
+              },
+            ],
+          },
+        });
+        return;
+      }
+
+      if (msg.command === 'browser') {
+        if (msg.params.action === 'tabs') {
+          sendText({
+            type: 'cmd_response',
+            id: msg.id,
+            ok: true,
+            data: {
+              tabs: [{ id: 101, windowId: 1, index: 0, title: 'Example Domain', url: 'https://example.com', active: true }],
+              activeTabId: 101,
+              windowCount: 1,
+            },
+          });
+          return;
+        }
+        if (msg.params.action === 'new-tab') {
+          sendText({
+            type: 'cmd_response',
+            id: msg.id,
+            ok: true,
+            data: { tab: { id: 102, windowId: 1, url: msg.params.url || 'chrome://newtab', active: true } },
+          });
+          return;
+        }
+        if (msg.params.action === 'eval') {
+          if (!evalAllowed) {
+            sendText({
+              type: 'cmd_response',
+              id: msg.id,
+              ok: false,
+              error: { code: ERROR_CODES.ERR_USER_DENIED, message: 'Eval disabled.' },
+            });
+            return;
+          }
+          sendText({
+            type: 'cmd_response',
+            id: msg.id,
+            ok: true,
+            data: { tabId: msg.params.tabId ?? 101, result: 'Example Domain' },
+          });
+          return;
+        }
+        sendText({
+          type: 'cmd_response',
+          id: msg.id,
+          ok: true,
+          data: { tabId: msg.params.tabId ?? 101, closedTabId: msg.params.tabId ?? 101 },
+        });
+        return;
+      }
+
+      sendText({
+        type: 'cmd_response',
+        id: msg.id,
+        ok: true,
+        data: { platform: 'browser', command: msg.command },
+      });
+    },
+  });
+  t.after(() => browserClient.close());
+
+  const runCliCmd = async (args) => {
+    const { stdout } = await execFileAsync(process.execPath, [CLI_BIN, ...args], {
+      cwd: workDir,
+      env: { ...process.env, OMNIPILOT_HOME: stateDir },
+    });
+    return JSON.parse(stdout);
+  };
+
+  const devicesRes = await runCliCmd(['devices', '--json']);
+  assert.equal(devicesRes.devices[0].platform, 'browser');
+
+  const shotRes = await runCliCmd(['screenshot', '--target', 'browser', '--method', 'browser', '--json']);
+  assert.equal(shotRes.ok, true);
+  assert.equal(shotRes.capture_method, 'browser');
+  assert.equal(shotRes.element_count, 1);
+
+  const tabsRes = await runCliCmd(['browser', 'tabs', '--target', 'browser', '--json']);
+  assert.equal(tabsRes.tabs[0].id, 101);
+
+  const newTabRes = await runCliCmd(['browser', 'new-tab', '--target', 'browser', '--url', 'https://example.org', '--json']);
+  assert.equal(newTabRes.tab.id, 102);
+
+  await runCliCmd(['browser', 'reload', '--target', 'browser', '--tab-id', '101', '--json']);
+  await runCliCmd(['browser', 'back', '--target', 'browser', '--tab-id', '101', '--json']);
+  await runCliCmd(['browser', 'forward', '--target', 'browser', '--tab-id', '101', '--json']);
+  await runCliCmd(['browser', 'close-tab', '--target', 'browser', '--tab-id', '102', '--json']);
+
+  await assert.rejects(
+    () => execFileAsync(process.execPath, [CLI_BIN, 'browser', 'eval', '--target', 'browser', '--script', 'document.title', '--json'], {
+      cwd: workDir,
+      env: { ...process.env, OMNIPILOT_HOME: stateDir },
+    }),
+    (err) => JSON.parse(err.stdout).error.code === ERROR_CODES.ERR_USER_DENIED,
+  );
+
+  evalAllowed = true;
+  const evalOk = await runCliCmd(['browser', 'eval', '--target', 'browser', '--tab-id', '101', '--script', 'document.title', '--json']);
+  assert.equal(evalOk.result, 'Example Domain');
+
+  assert.equal(recorded.some((r) => r.command === 'browser' && r.params.action === 'tabs'), true);
+  assert.equal(recorded.some((r) => r.command === 'browser' && r.params.action === 'eval' && r.params.tabId === 101), true);
+});

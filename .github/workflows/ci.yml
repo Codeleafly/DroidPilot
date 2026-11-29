@@ -23,12 +23,20 @@ jobs:
       - name: Verify zero runtime npm dependencies
         run: |
           node -e 'const pkg = JSON.parse(require("fs").readFileSync("cli/package.json", "utf8")); if (Object.keys(pkg.dependencies || {}).length !== 0) process.exit(1);'
+          if [ -d cli/node_modules ] || [ -d extension/node_modules ]; then
+            echo "node_modules must not exist in cli/ or extension/"
+            exit 1
+          fi
 
-      - name: Syntax check CLI ESM modules
-        run: find cli -name "*.js" -print0 | xargs -0 -n1 node --check
+      - name: Validate extension MV3 manifest
+        run: |
+          node -e 'const m = JSON.parse(require("fs").readFileSync("extension/manifest.json", "utf8")); if (m.manifest_version !== 3 || m.background?.type !== "module") process.exit(1);'
 
-      - name: Run CLI unit and protocol tests
-        run: find cli/test -name "*.test.js" -print0 | xargs -0 node --test
+      - name: Syntax check CLI and Extension JS modules
+        run: find cli extension -name "*.js" -print0 | xargs -0 -n1 node --check
+
+      - name: Run CLI and Extension unit and protocol tests
+        run: find cli/test extension/test -name "*.test.js" -print0 | xargs -0 node --test
 
       - name: Smoke check CLI entrypoint
         run: node cli/bin/omnipilot.js --help && node cli/bin/omnipilot.js --version

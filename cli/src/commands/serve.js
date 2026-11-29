@@ -264,7 +264,7 @@ export async function runServeCommand(args) {
     );
   } else {
     process.stdout.write(`OmniPilot WebSocket server listening on ${instance.wsAddress.address}:${instance.wsAddress.port}\n`);
-    process.stdout.write(`Connect URL (paste into OmniPilot Android/Desktop agent):\n`);
+    process.stdout.write(`Connect URL (paste into OmniPilot Android/Desktop/Browser agent):\n`);
     process.stdout.write(`  ${instance.smartUrl}\n`);
     process.stdout.write(`Run "omnipilot pair" to issue additional single-use device pairing URLs.\n`);
     process.stdout.write(`Press Ctrl+C or run "omnipilot stop" to shut down.\n`);

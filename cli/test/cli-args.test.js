@@ -35,6 +35,7 @@ test('prints --help and --version cleanly including cross-platform and gaming co
   assert.match(help.stdout, /scroll/);
   assert.match(help.stdout, /hotkey/);
   assert.match(help.stdout, /windows/);
+  assert.match(help.stdout, /browser/);
   assert.match(help.stdout, /shell/);
   assert.match(help.stdout, /devices/);
   assert.match(help.stdout, /pair/);
@@ -56,7 +57,7 @@ test('prints --help and --version cleanly including cross-platform and gaming co
   for (const subcmd of [
     'serve', 'pair', 'devices', 'status', 'stop', 'ui-tree', 'audio', 'tap', 'click', 'move', 'scroll',
     'long-press', 'swipe', 'pinch', 'gesture', 'multi-tap', 'two-finger-swipe', 'rotate', 'combo',
-    'rapid-tap', 'type', 'key', 'hotkey', 'launch', 'open-url', 'windows', 'clipboard', 'device-info', 'files', 'shell',
+    'rapid-tap', 'type', 'key', 'hotkey', 'launch', 'open-url', 'windows', 'browser', 'clipboard', 'device-info', 'files', 'shell',
   ]) {
     const res = await runCli([subcmd, '--help']);
     assert.equal(res.code, 0, `Expected --help to exit 0 for ${subcmd}`);
@@ -70,6 +71,11 @@ test('prints --help and --version cleanly including cross-platform and gaming co
   for (const winSub of ['list', 'focus']) {
     const res = await runCli(['windows', winSub, '--help']);
     assert.equal(res.code, 0, `Expected windows ${winSub} --help to exit 0`);
+    assert.match(res.stdout, /Usage:/);
+  }
+  for (const browserSub of ['tabs', 'new-tab', 'close-tab', 'back', 'forward', 'reload', 'eval']) {
+    const res = await runCli(['browser', browserSub, '--help']);
+    assert.equal(res.code, 0, `Expected browser ${browserSub} --help to exit 0`);
     assert.match(res.stdout, /Usage:/);
   }
 });
@@ -286,6 +292,25 @@ test('validates CLI arguments, negative numeric flags, and emits structured --js
     );
     assert.equal(badComboRepeat.code, 2);
     assert.equal(JSON.parse(badComboRepeat.stdout).error.code, ERROR_CODES.ERR_INVALID_PAYLOAD);
+
+    const badBrowserSub = await runCli(['browser', 'bogus', '--json'], { OMNIPILOT_HOME: emptyHome });
+    assert.equal(badBrowserSub.code, 2);
+    assert.equal(JSON.parse(badBrowserSub.stdout).error.code, ERROR_CODES.ERR_INVALID_PAYLOAD);
+
+    const badBrowserEval = await runCli(['browser', 'eval', '--json'], { OMNIPILOT_HOME: emptyHome });
+    assert.equal(badBrowserEval.code, 2);
+    assert.equal(JSON.parse(badBrowserEval.stdout).error.code, ERROR_CODES.ERR_INVALID_PAYLOAD);
+
+    const badBrowserUrl = await runCli(['browser', 'new-tab', '--url', 'no-scheme', '--json'], { OMNIPILOT_HOME: emptyHome });
+    assert.equal(badBrowserUrl.code, 2);
+    assert.equal(JSON.parse(badBrowserUrl.stdout).error.code, ERROR_CODES.ERR_INVALID_PAYLOAD);
+
+    const validBrowserEval = await runCli(
+      ['browser', 'eval', '--target', 'browser', '--tab-id', '12', '--script', 'document.title', '--json'],
+      { OMNIPILOT_HOME: emptyHome },
+    );
+    assert.equal(validBrowserEval.code, 1);
+    assert.equal(JSON.parse(validBrowserEval.stdout).error.code, ERROR_CODES.ERR_DAEMON_NOT_RUNNING);
   } finally {
     await fs.rm(emptyHome, { recursive: true, force: true });
   }
