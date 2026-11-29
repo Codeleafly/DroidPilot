@@ -1,12 +1,12 @@
 {
-  "name": "droidpilot",
-  "version": "0.1.0",
-  "description": "Zero-dependency remote Android automation bridge CLI for AI coding agents and developers.",
+  "name": "omnipilot",
+  "version": "1.0.0",
+  "description": "Zero-dependency cross-platform remote device automation bridge CLI (Android, Windows, Linux, macOS) for AI coding agents and developers.",
   "type": "module",
   "main": "./src/config.js",
   "bin": {
-    "droidpilot": "./bin/droidpilot.js",
-    "droidc": "./bin/droidpilot.js"
+    "omnipilot": "./bin/omnipilot.js",
+    "omnic": "./bin/omnipilot.js"
   },
   "files": [
     "bin/",
@@ -14,12 +14,12 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Codeleafly/DroidPilot.git",
+    "url": "git+https://github.com/Codeleafly/OmniPilot.git",
     "directory": "cli"
   },
-  "homepage": "https://github.com/Codeleafly/DroidPilot#readme",
+  "homepage": "https://github.com/Codeleafly/OmniPilot#readme",
   "bugs": {
-    "url": "https://github.com/Codeleafly/DroidPilot/issues"
+    "url": "https://github.com/Codeleafly/OmniPilot/issues"
   },
   "scripts": {
     "check": "find . -name '*.js' -not -path './node_modules/*' -print0 | xargs -0 -n1 node --check",
@@ -27,6 +27,9 @@
   },
   "keywords": [
     "android",
+    "windows",
+    "linux",
+    "macos",
     "automation",
     "accessibility",
     "ai-agent",

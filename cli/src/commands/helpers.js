@@ -43,6 +43,7 @@ export function parseCommandArgs(args, options = {}, allowPositionals = false) {
     help: { type: 'boolean', short: 'h', default: false },
     json: { type: 'boolean', default: false },
     timeout: { type: 'string' },
+    target: { type: 'string' },
     ...options,
   };
   const normalizedArgs = normalizeNegativeOptionValues(args, fullOptions);
@@ -141,21 +142,30 @@ export function buildSmartConnectUrl({ host, port, publicUrl, pairingCode }) {
   let base;
   if (publicUrl) {
     const u = new URL(publicUrl);
-    u.searchParams.set('code', pairingCode);
+    if (pairingCode) u.searchParams.set('code', pairingCode);
     return u.toString();
   }
   const rawHost = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host;
   const connectHost = rawHost.includes(':') && !rawHost.startsWith('[') ? `[${rawHost}]` : rawHost;
   base = new URL(`ws://${connectHost}:${port}`);
-  base.searchParams.set('code', pairingCode);
+  if (pairingCode) base.searchParams.set('code', pairingCode);
   return base.toString();
 }
 
-export async function dispatchDeviceCommand({ action, params = {}, timeoutMs = DEFAULT_TIMEOUT_MS, binaryBuffer = null, binaryKind, binaryMime }) {
+export async function dispatchDeviceCommand({
+  action,
+  params = {},
+  target = undefined,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  binaryBuffer = null,
+  binaryKind,
+  binaryMime,
+}) {
   validateCommandParams(action, params);
   const res = await sendIpcCommand({
     action,
     params,
+    target,
     timeoutMs,
     binaryBuffer,
     binaryKind,

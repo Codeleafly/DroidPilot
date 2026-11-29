@@ -20,18 +20,71 @@ jobs:
         with:
           node-version: ${{ matrix.node-version }}
 
-      - name: Verify zero runtime npm dependencies
+      - name: Verify zero runtime dependencies and zero Python files
         run: |
           node -e 'const pkg = JSON.parse(require("fs").readFileSync("cli/package.json", "utf8")); if (Object.keys(pkg.dependencies || {}).length !== 0) process.exit(1);'
+          if [ -e extension/package.json ] || [ -d cli/node_modules ] || [ -d extension/node_modules ]; then
+            echo "package.json/node_modules must not introduce third-party dependencies in cli/ or extension/"
+            exit 1
+          fi
+          if [ -n "$(find . -name '*.py' -not -path './.git/*')" ]; then
+            echo "Python files are forbidden in this repository"
+            exit 1
+          fi
 
-      - name: Syntax check CLI ESM modules
-        run: find cli -name "*.js" -print0 | xargs -0 -n1 node --check
+      - name: Validate extension MV3 manifest and assets
+        run: |
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const m = JSON.parse(fs.readFileSync("extension/manifest.json", "utf8"));
+            if (m.manifest_version !== 3 || m.background?.type !== "module") process.exit(1);
+            for (const rel of Object.values(m.icons || {})) {
+              if (!fs.existsSync(path.join("extension", rel))) {
+                console.error("Missing extension icon:", rel);
+                process.exit(1);
+              }
+            }
+          '
 
-      - name: Run CLI unit and protocol tests
-        run: find cli/test -name "*.test.js" -print0 | xargs -0 node --test
+      - name: Syntax check CLI and Extension JS modules
+        run: find cli extension -name "*.js" -print0 | xargs -0 -n1 node --check
+
+      - name: Run CLI and Extension unit and protocol tests
+        run: find cli/test extension/test -name "*.test.js" -print0 | xargs -0 node --test
 
       - name: Smoke check CLI entrypoint
-        run: node cli/bin/droidpilot.js --help && node cli/bin/droidpilot.js --version
+        run: node cli/bin/omnipilot.js --help && node cli/bin/omnipilot.js --version
+
+  desktop-check:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - name: Verify zero external Go dependencies
+        shell: bash
+        run: |
+          if grep -qE '^\s*require\s' desktop/go.mod; then
+            echo "desktop/go.mod must have zero external dependencies"
+            exit 1
+          fi
+
+      - name: Run Go vet, tests, and build desktop agent
+        working-directory: desktop
+        run: |
+          go vet ./...
+          go test ./...
+          go build ./cmd/omnipilot-agent
 
   android-check:
     runs-on: ubuntu-latest
@@ -50,10 +103,10 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
-      - name: Verify play flavor omits MANAGE_EXTERNAL_STORAGE
+      - name: Verify play and main manifests omit MANAGE_EXTERNAL_STORAGE
         run: |
-          if grep -q "MANAGE_EXTERNAL_STORAGE" android/app/src/play/AndroidManifest.xml; then
-            echo "play flavor must NOT declare MANAGE_EXTERNAL_STORAGE"
+          if grep -rn "MANAGE_EXTERNAL_STORAGE" android/app/src/main/ android/app/src/play/; then
+            echo "main and play flavors must NOT declare MANAGE_EXTERNAL_STORAGE"
             exit 1
           fi
 

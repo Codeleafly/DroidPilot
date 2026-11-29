@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OmniPilot Browser Bridge</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="container">
+    <header class="header">
+      <div class="brand">
+        <img class="brand-icon" src="../icons/icon48.png" alt="OmniPilot" width="28" height="28" />
+        <div>
+          <h1 class="title">OmniPilot</h1>
+          <p id="versionSubtitle" class="subtitle">v1.0.0 (Browser)</p>
+        </div>
+      </div>
+      <div class="status-pill" id="statusPill">
+        <span class="status-dot" id="statusDot"></span>
+        <span id="statusText">Disconnected</span>
+      </div>
+    </header>
+
+    <section id="approvalCard" class="card approval-card hidden" aria-live="assertive">
+      <div class="card-title warning-title">ACTION APPROVAL REQUIRED</div>
+      <div id="approvalTitle" class="approval-headline">Allow remote action?</div>
+      <pre id="approvalDesc" class="approval-desc"></pre>
+      <div class="btn-row">
+        <button id="denyBtn" class="btn btn-outline-danger" type="button">Deny</button>
+        <button id="allowBtn" class="btn btn-primary" type="button">Allow</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">CONNECTION</div>
+      <label class="field-label" for="connectUrlInput">Server URL (wss://... or ws://...)</label>
+      <div class="input-row">
+        <input
+          id="connectUrlInput"
+          type="text"
+          spellcheck="false"
+          autocomplete="off"
+          placeholder="ws://127.0.0.1:8765/?code=XXXX-XXXX"
+        />
+        <button id="pasteBtn" class="btn btn-outline" type="button">Paste</button>
+      </div>
+
+      <label class="checkbox-row">
+        <input id="allowInsecureWs" type="checkbox" />
+        <span>Allow insecure ws:// (local / VPS testing)</span>
+      </label>
+
+      <div id="errorBanner" class="error-banner hidden"></div>
+
+      <div id="disconnectedActions" class="btn-row">
+        <button id="connectBtn" class="btn btn-primary full-width" type="button">Connect</button>
+      </div>
+      <div id="connectedActions" class="btn-row hidden">
+        <button id="disconnectBtn" class="btn btn-danger" type="button">Disconnect</button>
+        <button id="pauseBtn" class="btn btn-outline" type="button">Pause Control</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">ACTIVE TAB &amp; TARGET</div>
+      <div class="kv-row">
+        <span class="kv-label">Device</span>
+        <span id="deviceNameText" class="kv-val mono">-</span>
+      </div>
+      <div class="kv-row">
+        <span class="kv-label">Active Tab</span>
+        <span id="activeTabTitle" class="kv-val truncate">-</span>
+      </div>
+      <div id="activeTabUrl" class="sub-url mono truncate"></div>
+      <div id="restrictedHint" class="warn-hint hidden">
+        Restricted browser page (chrome:// / about:). Switch to an http(s):// tab for DOM &amp; screenshot capture.
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">SAFETY &amp; CONTROLS</div>
+      <label class="toggle-row">
+        <span>
+          <span class="toggle-title">Confirm sensitive actions</span>
+          <span class="toggle-sub">Prompt Allow/Deny before remote page eval</span>
+        </span>
+        <input id="confirmSensitive" class="switch" type="checkbox" checked />
+      </label>
+
+      <label class="toggle-row">
+        <span>
+          <span class="toggle-title">Allow remote page JS (eval)</span>
+          <span class="toggle-sub">Off by default; permits browser eval --script</span>
+        </span>
+        <input id="allowEval" class="switch" type="checkbox" />
+      </label>
+
+      <label class="toggle-row">
+        <span>
+          <span class="toggle-title">Include non-interactive DOM nodes</span>
+          <span class="toggle-sub">Include text &amp; layout nodes in ui_tree</span>
+        </span>
+        <input id="includeAllNodes" class="switch" type="checkbox" />
+      </label>
+    </section>
+
+    <section class="card">
+      <div class="card-title">RECENT COMMANDS</div>
+      <div id="logsContainer" class="logs-list">
+        <div class="empty-logs">No remote commands executed yet.</div>
+      </div>
+    </section>
+  </div>
+  <script src="popup.js" defer></script>
+</body>
+</html>

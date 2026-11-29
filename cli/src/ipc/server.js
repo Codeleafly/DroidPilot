@@ -15,12 +15,26 @@ function verifyTokenConstantTime(expected, provided) {
   return crypto.timingSafeEqual(a, b);
 }
 
+function buildSmartUrlWithCode(basePublicUrl, wsAddr, pairingCode) {
+  if (basePublicUrl) {
+    const u = new URL(basePublicUrl);
+    u.searchParams.set('code', pairingCode);
+    return u.toString();
+  }
+  const host = wsAddr?.address === '0.0.0.0' || wsAddr?.address === '::' ? '127.0.0.1' : (wsAddr?.address || '127.0.0.1');
+  const connectHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+  const u = new URL(`ws://${connectHost}:${wsAddr?.port ?? 8765}`);
+  u.searchParams.set('code', pairingCode);
+  return u.toString();
+}
+
 export class IpcServer {
   constructor({
     wsServer,
     stateDir = getStateDir(),
     publicUrl = null,
-    outDir = './screenshots_droidC',
+    baseUrl = null,
+    outDir = './screenshots_omniC',
     onStopRequested = null,
     onActivity = null,
   }) {
@@ -31,6 +45,7 @@ export class IpcServer {
     this.ipcTcpPort = null;
     this.ipcToken = crypto.randomBytes(24).toString('hex');
     this.publicUrl = publicUrl;
+    this.baseUrl = baseUrl;
     this.outDir = outDir;
     this.onStopRequested = onStopRequested;
     this.onActivity = onActivity;
@@ -57,7 +72,7 @@ export class IpcServer {
         aliveSocket.destroy();
         throw new ProtocolError(
           ERROR_CODES.ERR_INTERNAL,
-          `DroidPilot daemon is already running (PID ${existing.pid}). Run "droidpilot stop" first.`,
+          `OmniPilot daemon is already running (PID ${existing.pid}). Run "omnipilot stop" first.`,
         );
       }
     }
@@ -93,6 +108,7 @@ export class IpcServer {
     this.stateWriteChain = this.stateWriteChain.then(async () => {
       if (this.closed) return;
       const wsAddr = this.wsServer.address();
+      const connectedDevices = this.wsServer.getConnectedDevices();
       const state = {
         pid: process.pid,
         ipcSocketPath: this.socketPath,
@@ -103,7 +119,8 @@ export class IpcServer {
         publicUrl: this.publicUrl,
         outDir: this.outDir,
         startedAt: this.startedAt,
-        connectedDevice: this.wsServer.getConnectedDevice(),
+        connectedDevice: connectedDevices[0] ?? null,
+        connectedDevices,
       };
       const tmp = `${this.stateFile}.${process.pid}.tmp`;
       await fs.writeFile(tmp, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
@@ -188,6 +205,7 @@ export class IpcServer {
 
           if (req.action === 'daemon.status') {
             const wsAddr = this.wsServer.address();
+            const connectedDevices = this.wsServer.getConnectedDevices();
             writeJsonLine(socket, {
               id,
               ok: true,
@@ -199,7 +217,39 @@ export class IpcServer {
                 wsPort: wsAddr?.port ?? null,
                 publicUrl: this.publicUrl,
                 pairingAvailable: Boolean(this.wsServer.authManager.getPairingCode()),
-                connectedDevice: this.wsServer.getConnectedDevice(),
+                pairingCodesAvailable: this.wsServer.authManager.getAvailablePairingCount(),
+                deviceCount: connectedDevices.length,
+                connectedDevice: connectedDevices[0] ?? null,
+                connectedDevices,
+              },
+            });
+            return;
+          }
+
+          if (req.action === 'daemon.devices') {
+            const devices = this.wsServer.getConnectedDevices();
+            writeJsonLine(socket, {
+              id,
+              ok: true,
+              data: {
+                deviceCount: devices.length,
+                devices,
+              },
+            });
+            return;
+          }
+
+          if (req.action === 'daemon.pair') {
+            const code = this.wsServer.authManager.issuePairingCode();
+            const wsAddr = this.wsServer.address();
+            const connectUrl = buildSmartUrlWithCode(this.baseUrl, wsAddr, code);
+            writeJsonLine(socket, {
+              id,
+              ok: true,
+              data: {
+                pairingCode: code,
+                connectUrl,
+                pairingCodesAvailable: this.wsServer.authManager.getAvailablePairingCount(),
               },
             });
             return;
@@ -217,6 +267,7 @@ export class IpcServer {
 
           const binaryPayload = typeof req.binaryBase64 === 'string' ? Buffer.from(req.binaryBase64, 'base64') : null;
           const result = await this.wsServer.sendCommand(req.action, req.params ?? {}, {
+            target: req.target || null,
             timeoutMs: req.timeoutMs,
             binaryPayload,
             binaryKind: req.binaryKind,

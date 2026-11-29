@@ -2,6 +2,8 @@ export const ERROR_CODES = Object.freeze({
   ERR_AUTH_FAILED: 'ERR_AUTH_FAILED',
   ERR_DEVICE_OFFLINE: 'ERR_DEVICE_OFFLINE',
   ERR_DEVICE_BUSY: 'ERR_DEVICE_BUSY',
+  ERR_TARGET_NOT_FOUND: 'ERR_TARGET_NOT_FOUND',
+  ERR_AMBIGUOUS_TARGET: 'ERR_AMBIGUOUS_TARGET',
   ERR_PAUSED_BY_USER: 'ERR_PAUSED_BY_USER',
   ERR_USER_DENIED: 'ERR_USER_DENIED',
   ERR_ACCESSIBILITY_DISABLED: 'ERR_ACCESSIBILITY_DISABLED',
@@ -10,10 +12,13 @@ export const ERROR_CODES = Object.freeze({
   ERR_STORAGE_PERMISSION: 'ERR_STORAGE_PERMISSION',
   ERR_INVALID_PAYLOAD: 'ERR_INVALID_PAYLOAD',
   ERR_UNKNOWN_COMMAND: 'ERR_UNKNOWN_COMMAND',
+  ERR_UNSUPPORTED: 'ERR_UNSUPPORTED',
   ERR_TIMEOUT: 'ERR_TIMEOUT',
   ERR_DAEMON_NOT_RUNNING: 'ERR_DAEMON_NOT_RUNNING',
   ERR_INTERNAL: 'ERR_INTERNAL',
 });
+
+export const SUPPORTED_PLATFORMS = new Set(['android', 'windows', 'linux', 'macos', 'browser']);
 
 export const WS_MESSAGE_TYPES = Object.freeze({
   AUTH_CHALLENGE: 'auth_challenge',
@@ -31,6 +36,9 @@ export const DEVICE_COMMANDS = new Set([
   'screenshot',
   'ui_tree',
   'tap',
+  'click',
+  'move',
+  'scroll',
   'long_press',
   'swipe',
   'pinch',
@@ -50,10 +58,57 @@ export const DEVICE_COMMANDS = new Set([
   'files.write',
   'files.mkdir',
   'clipboard',
+  'windows',
+  'browser',
+  'shell',
   'device_info',
 ]);
 
+export const MODIFIER_KEYS = new Set([
+  'CTRL',
+  'LCTRL',
+  'RCTRL',
+  'ALT',
+  'LALT',
+  'RALT',
+  'SHIFT',
+  'LSHIFT',
+  'RSHIFT',
+  'META',
+  'LWIN',
+  'RWIN',
+]);
+
+export const KEY_ALIASES = Object.freeze({
+  CONTROL: 'CTRL',
+  OPTION: 'ALT',
+  WIN: 'META',
+  SUPER: 'META',
+  CMD: 'META',
+  COMMAND: 'META',
+  ESC: 'ESCAPE',
+  RETURN: 'ENTER',
+  DEL: 'DELETE',
+  INS: 'INSERT',
+  PGUP: 'PAGE_UP',
+  PGDN: 'PAGE_DOWN',
+  PRTSC: 'PRINT_SCREEN',
+  PRINTSCREEN: 'PRINT_SCREEN',
+  '-': 'MINUS',
+  '=': 'EQUALS',
+  '[': 'LEFT_BRACKET',
+  ']': 'RIGHT_BRACKET',
+  '\\': 'BACKSLASH',
+  ';': 'SEMICOLON',
+  "'": 'APOSTROPHE',
+  '`': 'GRAVE',
+  ',': 'COMMA',
+  '.': 'PERIOD',
+  '/': 'SLASH',
+});
+
 export const ALLOWED_KEYS = new Set([
+  // Android & OS navigation/global keys
   'HOME',
   'BACK',
   'RECENTS',
@@ -70,11 +125,71 @@ export const ALLOWED_KEYS = new Set([
   'DPAD_CENTER',
   'TAB',
   'ESCAPE',
+  // Standard keyboard navigation, editing & locks
+  'UP',
+  'DOWN',
+  'LEFT',
+  'RIGHT',
+  'SPACE',
+  'BACKSPACE',
+  'DELETE',
+  'INSERT',
+  'END',
+  'PAGE_UP',
+  'PAGE_DOWN',
+  'CAPS_LOCK',
+  'NUM_LOCK',
+  'SCROLL_LOCK',
+  'PRINT_SCREEN',
+  'PAUSE',
+  'MENU',
+  'APPS',
+  // Modifiers (usable standalone or in combos like CTRL+W)
+  ...MODIFIER_KEYS,
+  // Function keys F1..F24
+  ...Array.from({ length: 24 }, (_, i) => `F${i + 1}`),
+  // Letters A..Z
+  ...Array.from({ length: 26 }, (_, i) => String.fromCharCode(65 + i)),
+  // Digits 0..9
+  ...Array.from({ length: 10 }, (_, i) => String(i)),
+  // Numpad
+  ...Array.from({ length: 10 }, (_, i) => `NUMPAD_${i}`),
+  'NUMPAD_ADD',
+  'NUMPAD_SUB',
+  'NUMPAD_MUL',
+  'NUMPAD_DIV',
+  'NUMPAD_DECIMAL',
+  'NUMPAD_ENTER',
+  // Punctuation
+  'MINUS',
+  'EQUALS',
+  'PLUS',
+  'LEFT_BRACKET',
+  'RIGHT_BRACKET',
+  'BACKSLASH',
+  'SEMICOLON',
+  'APOSTROPHE',
+  'GRAVE',
+  'COMMA',
+  'PERIOD',
+  'SLASH',
+  // Media keys
+  'VOLUME_UP',
+  'VOLUME_DOWN',
+  'VOLUME_MUTE',
+  'MEDIA_PLAY_PAUSE',
+  'MEDIA_NEXT',
+  'MEDIA_PREV',
+  'MEDIA_STOP',
 ]);
 
+export const MOUSE_BUTTONS = new Set(['left', 'right', 'middle']);
+export const KEY_ACTIONS = new Set(['press', 'down', 'up']);
+export const SCROLL_DIRECTIONS = new Set(['up', 'down', 'left', 'right']);
 export const TYPE_MODES = new Set(['auto', 'paste', 'step']);
-export const COMBO_STEP_TYPES = new Set(['tap', 'swipe', 'multi_tap', 'wait', 'key', 'joystick']);
-export const SCREENSHOT_METHODS = new Set(['auto', 'accessibility', 'projection']);
+export const COMBO_STEP_TYPES = new Set(['tap', 'click', 'move', 'scroll', 'swipe', 'multi_tap', 'wait', 'key', 'joystick', 'type']);
+export const SCREENSHOT_METHODS = new Set(['auto', 'accessibility', 'projection', 'desktop', 'browser']);
+export const BROWSER_ACTIONS = new Set(['tabs', 'new-tab', 'close-tab', 'back', 'forward', 'reload', 'eval']);
 export const AUDIO_SOURCES = new Set(['internal', 'mic']);
 export const MAX_BINARY_META_BYTES = 1024 * 1024;
 export const MAX_COMBO_STEPS = 50;
@@ -92,6 +207,62 @@ export class ProtocolError extends Error {
 
 export function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Parses and normalizes a key or key-combination string (e.g. "HOME", "CTRL+W", "ctrl+shift+t").
+ */
+export function parseKeyCombo(rawKey, prefix = '') {
+  if (typeof rawKey !== 'string' || rawKey.trim().length === 0) {
+    throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `${prefix}key must be a non-empty string.`);
+  }
+  const rawParts = rawKey.trim().split('+');
+  if (rawParts.some((p) => p.trim().length === 0)) {
+    throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `Invalid ${prefix}key syntax "${rawKey}".`);
+  }
+  if (rawParts.length > 5) {
+    throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `${prefix}key combination supports at most 5 keys.`);
+  }
+
+  const tokens = rawParts.map((part) => {
+    const upper = part.trim().toUpperCase();
+    const mapped = KEY_ALIASES[upper] || upper;
+    if (!ALLOWED_KEYS.has(mapped)) {
+      throw new ProtocolError(
+        ERROR_CODES.ERR_INVALID_PAYLOAD,
+        `Invalid ${prefix}key "${rawKey}" (unknown token "${part.trim()}").`,
+      );
+    }
+    return mapped;
+  });
+
+  const nonModifiers = tokens.filter((t) => !MODIFIER_KEYS.has(t));
+  if (nonModifiers.length > 1) {
+    throw new ProtocolError(
+      ERROR_CODES.ERR_INVALID_PAYLOAD,
+      `Invalid ${prefix}key combination "${rawKey}": combine modifiers (CTRL/ALT/SHIFT/META) with at most one primary key.`,
+    );
+  }
+
+  // Deduplicate modifiers while preserving primary key last
+  const seenMods = new Set();
+  const ordered = [];
+  for (const t of tokens) {
+    if (MODIFIER_KEYS.has(t)) {
+      if (!seenMods.has(t)) {
+        seenMods.add(t);
+        ordered.push(t);
+      }
+    }
+  }
+  if (nonModifiers.length === 1) {
+    ordered.push(nonModifiers[0]);
+  }
+
+  return {
+    canonical: ordered.join('+'),
+    tokens: ordered,
+  };
 }
 
 /**
@@ -196,6 +367,20 @@ function assertPointList(points, name, { minPoints = 1, maxPoints = 500 } = {}) 
   }
 }
 
+function assertValidUrl(rawUrl, fieldName = 'url') {
+  if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0) {
+    throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `Requires non-empty "${fieldName}".`);
+  }
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (!parsed.protocol) {
+      throw new Error('missing scheme');
+    }
+  } catch {
+    throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `Invalid URL "${rawUrl}". Include a scheme such as https://`);
+  }
+}
+
 function assertHumanJitter(params, prefix = '') {
   assertOptionalBoolean(params.human, `${prefix}human`);
   if (params.jitter !== undefined) {
@@ -266,14 +451,79 @@ function validateTapParams(params, prefix = '') {
   assertHumanJitter(params, prefix);
 }
 
+function validateClickParams(params, prefix = '') {
+  validateTapParams(params, prefix);
+  if (params.button !== undefined && (typeof params.button !== 'string' || !MOUSE_BUTTONS.has(params.button))) {
+    throw new ProtocolError(
+      ERROR_CODES.ERR_INVALID_PAYLOAD,
+      `Invalid ${prefix}button "${params.button}". Allowed: ${Array.from(MOUSE_BUTTONS).join(', ')}`,
+    );
+  }
+  if (params.clicks !== undefined) assertInt(params.clicks, `${prefix}clicks`, 1, 5);
+}
+
+function validateMoveParams(params, prefix = '') {
+  const hasXY = params.x !== undefined || params.y !== undefined;
+  const hasWaypoints = params.waypoints !== undefined;
+  if (hasXY === hasWaypoints) {
+    throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `${prefix}move requires either (x, y) or waypoints, not both.`);
+  }
+  if (hasXY) {
+    assertInt(params.x, `${prefix}x`, 0, 100_000);
+    assertInt(params.y, `${prefix}y`, 0, 100_000);
+  } else {
+    assertPointList(params.waypoints, `${prefix}waypoints`, { minPoints: 1, maxPoints: 100 });
+  }
+  if (params.durationMs !== undefined) assertInt(params.durationMs, `${prefix}durationMs`, 0, MAX_GESTURE_DURATION_MS);
+  if (params.curve !== undefined) assertInt(params.curve, `${prefix}curve`, -2_000, 2_000);
+  assertHumanJitter(params, prefix);
+}
+
+function validateScrollParams(params, prefix = '') {
+  if (params.x !== undefined || params.y !== undefined) {
+    assertInt(params.x, `${prefix}x`, 0, 100_000);
+    assertInt(params.y, `${prefix}y`, 0, 100_000);
+  }
+  const hasDirection = params.direction !== undefined;
+  const hasDelta = params.dx !== undefined || params.dy !== undefined;
+  if (!hasDirection && !hasDelta) {
+    throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `${prefix}scroll requires --direction or --dx/--dy.`);
+  }
+  if (hasDirection) {
+    if (typeof params.direction !== 'string' || !SCROLL_DIRECTIONS.has(params.direction)) {
+      throw new ProtocolError(
+        ERROR_CODES.ERR_INVALID_PAYLOAD,
+        `Invalid ${prefix}direction "${params.direction}". Allowed: up, down, left, right.`,
+      );
+    }
+    if (params.amount !== undefined) assertInt(params.amount, `${prefix}amount`, 1, 100);
+  }
+  if (params.dx !== undefined) assertInt(params.dx, `${prefix}dx`, -100, 100);
+  if (params.dy !== undefined) assertInt(params.dy, `${prefix}dy`, -100, 100);
+  if (params.durationMs !== undefined) assertInt(params.durationMs, `${prefix}durationMs`, 0, MAX_GESTURE_DURATION_MS);
+  assertOptionalBoolean(params.human, `${prefix}human`);
+}
+
 function validateSwipeParams(params, prefix = '') {
   assertInt(params.x1, `${prefix}x1`, 0, 100_000);
   assertInt(params.y1, `${prefix}y1`, 0, 100_000);
   assertInt(params.x2, `${prefix}x2`, 0, 100_000);
   assertInt(params.y2, `${prefix}y2`, 0, 100_000);
+  const durationMs = params.durationMs ?? 300;
+  const holdStartMs = params.holdStartMs ?? 0;
+  const holdEndMs = params.holdEndMs ?? 0;
   if (params.durationMs !== undefined) assertInt(params.durationMs, `${prefix}durationMs`, 1, MAX_GESTURE_DURATION_MS);
+  if (params.holdStartMs !== undefined) assertInt(params.holdStartMs, `${prefix}holdStartMs`, 0, 30_000);
+  if (params.holdEndMs !== undefined) assertInt(params.holdEndMs, `${prefix}holdEndMs`, 0, 30_000);
+  if (holdStartMs + durationMs + holdEndMs > MAX_GESTURE_DURATION_MS) {
+    throw new ProtocolError(
+      ERROR_CODES.ERR_INVALID_PAYLOAD,
+      `${prefix}swipe holdStartMs + durationMs + holdEndMs (${holdStartMs + durationMs + holdEndMs}ms) exceeds ${MAX_GESTURE_DURATION_MS}ms.`,
+    );
+  }
   if (params.curve !== undefined) assertInt(params.curve, `${prefix}curve`, -2_000, 2_000);
   assertHumanJitter(params, prefix);
+  return holdStartMs + durationMs + holdEndMs;
 }
 
 function validateMultiTapParams(params, prefix = '') {
@@ -364,12 +614,42 @@ function validateJoystickParams(params, prefix = '') {
 }
 
 function validateKeyParams(params, prefix = '') {
-  if (typeof params.key !== 'string' || !ALLOWED_KEYS.has(params.key.toUpperCase())) {
+  parseKeyCombo(params.key, prefix);
+  if (params.action !== undefined && (typeof params.action !== 'string' || !KEY_ACTIONS.has(params.action))) {
     throw new ProtocolError(
       ERROR_CODES.ERR_INVALID_PAYLOAD,
-      `Invalid ${prefix}key "${params.key}". Allowed: ${Array.from(ALLOWED_KEYS).join(', ')}`,
+      `Invalid ${prefix}action "${params.action}". Allowed: press, down, up.`,
     );
   }
+  if (params.repeat !== undefined) assertInt(params.repeat, `${prefix}repeat`, 1, 50);
+  assertOptionalBoolean(params.human, `${prefix}human`);
+}
+
+function validateTypeParams(params, prefix = '') {
+  if (typeof params.text !== 'string') {
+    throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `${prefix ? `${prefix}text` : '"text"'} must be a string.`);
+  }
+  assertOptionalBoolean(params.clear, `${prefix}clear`);
+  assertOptionalBoolean(params.submit, `${prefix}submit`);
+  if (params.mode !== undefined && (typeof params.mode !== 'string' || !TYPE_MODES.has(params.mode))) {
+    throw new ProtocolError(
+      ERROR_CODES.ERR_INVALID_PAYLOAD,
+      `Invalid ${prefix}type mode "${params.mode}". Allowed: ${Array.from(TYPE_MODES).join(', ')}`,
+    );
+  }
+  if (params.delayMs !== undefined) assertInt(params.delayMs, `${prefix}delayMs`, 0, 2_000);
+  assertOptionalBoolean(params.human, `${prefix}human`);
+
+  const mode = params.mode ?? 'auto';
+  const human = Boolean(params.human);
+  const effDelay = params.delayMs !== undefined
+    ? params.delayMs
+    : mode === 'step'
+      ? 35
+      : human && mode !== 'paste'
+        ? 42
+        : 0;
+  return Array.from(params.text).length * effDelay;
 }
 
 /**
@@ -401,6 +681,18 @@ export function validateCommandParams(command, params = {}) {
       validateTapParams(params);
       break;
     }
+    case 'click': {
+      validateClickParams(params);
+      break;
+    }
+    case 'move': {
+      validateMoveParams(params);
+      break;
+    }
+    case 'scroll': {
+      validateScrollParams(params);
+      break;
+    }
     case 'swipe': {
       validateSwipeParams(params);
       break;
@@ -411,6 +703,7 @@ export function validateCommandParams(command, params = {}) {
       assertNumber(params.scale, 'scale', 0.05, 20);
       if (params.spread !== undefined) assertInt(params.spread, 'spread', 10, 10_000);
       if (params.durationMs !== undefined) assertInt(params.durationMs, 'durationMs', 10, MAX_GESTURE_DURATION_MS);
+      assertOptionalBoolean(params.human, 'human');
       break;
     }
     case 'gesture': {
@@ -480,7 +773,6 @@ export function validateCommandParams(command, params = {}) {
               if (stroke.id !== undefined) {
                 nextContinuedIds.add(stroke.id);
               } else {
-                // Allow single anonymous continuation only if segment has 1 willContinue stroke
                 if (nextContinuedIds.has('__anonymous__')) {
                   throw new ProtocolError(
                     ERROR_CODES.ERR_INVALID_PAYLOAD,
@@ -550,6 +842,8 @@ export function validateCommandParams(command, params = {}) {
       if (!hasSteps && !hasBurst) {
         throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'combo requires either "steps" or burst shorthand (x, y, count).');
       }
+      const repeat = params.repeat ?? 1;
+      if (params.repeat !== undefined) assertInt(params.repeat, 'repeat', 1, 20);
 
       if (hasSteps) {
         if (!Array.isArray(params.steps) || params.steps.length === 0 || params.steps.length > MAX_COMBO_STEPS) {
@@ -572,9 +866,20 @@ export function validateCommandParams(command, params = {}) {
               validateTapParams(step, prefix);
               totalDurationMs += step.durationMs ?? 50;
               break;
+            case 'click':
+              validateClickParams(step, prefix);
+              totalDurationMs += step.durationMs ?? 50;
+              break;
+            case 'move':
+              validateMoveParams(step, prefix);
+              totalDurationMs += step.durationMs ?? 200;
+              break;
+            case 'scroll':
+              validateScrollParams(step, prefix);
+              totalDurationMs += step.durationMs ?? 150;
+              break;
             case 'swipe':
-              validateSwipeParams(step, prefix);
-              totalDurationMs += step.durationMs ?? 300;
+              totalDurationMs += validateSwipeParams(step, prefix);
               break;
             case 'multi_tap':
               totalDurationMs += validateMultiTapParams(step, prefix);
@@ -586,11 +891,14 @@ export function validateCommandParams(command, params = {}) {
             case 'key':
               validateKeyParams(step, prefix);
               break;
+            case 'type':
+              totalDurationMs += validateTypeParams(step, prefix);
+              break;
             case 'joystick':
               totalDurationMs += validateJoystickParams(step, prefix);
               break;
           }
-          if (totalDurationMs > MAX_GESTURE_DURATION_MS) {
+          if (totalDurationMs * repeat > MAX_GESTURE_DURATION_MS) {
             throw new ProtocolError(
               ERROR_CODES.ERR_INVALID_PAYLOAD,
               `combo total estimated duration exceeds ${MAX_GESTURE_DURATION_MS}ms.`,
@@ -606,7 +914,8 @@ export function validateCommandParams(command, params = {}) {
         if (params.intervalMs !== undefined) assertInt(params.intervalMs, 'intervalMs', 0, 10_000);
         if (params.durationMs !== undefined) assertInt(params.durationMs, 'durationMs', 1, 5_000);
         assertHumanJitter(params);
-        const totalBurstMs = params.count * durationMs + (params.count - 1) * intervalMs;
+        const singleBurstMs = params.count * durationMs + (params.count - 1) * intervalMs;
+        const totalBurstMs = repeat * singleBurstMs + (repeat - 1) * intervalMs;
         if (totalBurstMs > MAX_GESTURE_DURATION_MS) {
           throw new ProtocolError(
             ERROR_CODES.ERR_INVALID_PAYLOAD,
@@ -617,18 +926,7 @@ export function validateCommandParams(command, params = {}) {
       break;
     }
     case 'type': {
-      if (typeof params.text !== 'string') {
-        throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, '"text" must be a string.');
-      }
-      assertOptionalBoolean(params.clear, 'clear');
-      assertOptionalBoolean(params.submit, 'submit');
-      if (params.mode !== undefined && (typeof params.mode !== 'string' || !TYPE_MODES.has(params.mode))) {
-        throw new ProtocolError(
-          ERROR_CODES.ERR_INVALID_PAYLOAD,
-          `Invalid type mode "${params.mode}". Allowed: ${Array.from(TYPE_MODES).join(', ')}`,
-        );
-      }
-      if (params.delayMs !== undefined) assertInt(params.delayMs, 'delayMs', 0, 2_000);
+      validateTypeParams(params);
       break;
     }
     case 'key': {
@@ -638,8 +936,9 @@ export function validateCommandParams(command, params = {}) {
     case 'launch': {
       const hasPkg = typeof params.packageName === 'string' && params.packageName.trim().length > 0;
       const hasComp = typeof params.component === 'string' && params.component.trim().length > 0;
-      if (!hasPkg && !hasComp) {
-        throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'launch requires non-empty "packageName" or "component".');
+      const hasApp = typeof params.app === 'string' && params.app.trim().length > 0;
+      if (!hasPkg && !hasComp && !hasApp) {
+        throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'launch requires non-empty "packageName", "component", or "app".');
       }
       if (params.packageName != null && typeof params.packageName !== 'string') {
         throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, '"packageName" must be a string.');
@@ -647,19 +946,35 @@ export function validateCommandParams(command, params = {}) {
       if (params.component != null && (typeof params.component !== 'string' || !params.component.includes('/'))) {
         throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, '"component" must be in "<package>/<activity>" format.');
       }
+      if (params.args !== undefined && (!Array.isArray(params.args) || params.args.some((a) => typeof a !== 'string'))) {
+        throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, '"args" must be an array of strings.');
+      }
       break;
     }
     case 'open_url': {
-      if (typeof params.url !== 'string' || params.url.trim().length === 0) {
-        throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'open_url requires non-empty "url".');
+      assertValidUrl(params.url, 'url');
+      break;
+    }
+    case 'browser': {
+      if (typeof params.action !== 'string' || !BROWSER_ACTIONS.has(params.action)) {
+        throw new ProtocolError(
+          ERROR_CODES.ERR_INVALID_PAYLOAD,
+          `browser action must be one of: ${Array.from(BROWSER_ACTIONS).join(', ')}.`,
+        );
       }
-      try {
-        const parsed = new URL(params.url.trim());
-        if (!parsed.protocol) {
-          throw new Error('missing scheme');
+      if (params.tabId !== undefined) {
+        assertInt(params.tabId, 'tabId', 1, 2_147_483_647);
+      }
+      if (params.action === 'new-tab' && params.url !== undefined) {
+        assertValidUrl(params.url, 'url');
+      }
+      if (params.action === 'eval') {
+        if (typeof params.script !== 'string' || params.script.trim().length === 0) {
+          throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'browser eval requires non-empty "script".');
         }
-      } catch {
-        throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `Invalid URL "${params.url}". Include a scheme such as https://`);
+        if (params.script.length > 256_000) {
+          throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'browser eval "script" exceeds 256000 characters.');
+        }
       }
       break;
     }
@@ -697,6 +1012,33 @@ export function validateCommandParams(command, params = {}) {
       }
       break;
     }
+    case 'windows': {
+      if (params.action !== 'list' && params.action !== 'focus') {
+        throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'windows action must be "list" or "focus".');
+      }
+      if (params.action === 'focus') {
+        const hasId = typeof params.id === 'string' && params.id.trim().length > 0;
+        const hasTitle = typeof params.title === 'string' && params.title.trim().length > 0;
+        const hasPid = Number.isInteger(params.pid) && params.pid > 0;
+        if (!hasId && !hasTitle && !hasPid) {
+          throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'windows focus requires "id", "title", or "pid".');
+        }
+      }
+      break;
+    }
+    case 'shell': {
+      if (typeof params.command !== 'string' || params.command.trim().length === 0) {
+        throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'shell requires non-empty "command".');
+      }
+      if (params.cwd !== undefined && typeof params.cwd !== 'string') {
+        throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'shell "cwd" must be a string.');
+      }
+      if (params.shell !== undefined && typeof params.shell !== 'string') {
+        throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'shell "shell" must be a string.');
+      }
+      if (params.timeoutMs !== undefined) assertInt(params.timeoutMs, 'timeoutMs', 100, 300_000);
+      break;
+    }
     case 'device_info':
       break;
   }
@@ -714,6 +1056,11 @@ export function validateWsMessage(msg) {
     case WS_MESSAGE_TYPES.AUTH_RESPONSE:
       if (typeof msg.deviceId !== 'string' || !msg.deviceId || typeof msg.hmac !== 'string' || !msg.hmac) {
         throw new ProtocolError(ERROR_CODES.ERR_AUTH_FAILED, 'auth_response requires "deviceId" and "hmac".');
+      }
+      if (msg.platform !== undefined) {
+        if (typeof msg.platform !== 'string' || !SUPPORTED_PLATFORMS.has(msg.platform.toLowerCase())) {
+          throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, `Unsupported platform "${msg.platform}".`);
+        }
       }
       break;
     case WS_MESSAGE_TYPES.CMD_RESPONSE:
@@ -744,7 +1091,10 @@ export function validateIpcRequest(req) {
   if (typeof req.action !== 'string' || !req.action) {
     throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'IPC request missing action.');
   }
-  if (req.action !== 'daemon.status' && req.action !== 'daemon.stop') {
+  if (req.target !== undefined && req.target !== null && typeof req.target !== 'string') {
+    throw new ProtocolError(ERROR_CODES.ERR_INVALID_PAYLOAD, 'IPC request "target" must be a string.');
+  }
+  if (req.action !== 'daemon.status' && req.action !== 'daemon.stop' && req.action !== 'daemon.devices' && req.action !== 'daemon.pair') {
     validateCommandParams(req.action, req.params ?? {});
   }
   return req;

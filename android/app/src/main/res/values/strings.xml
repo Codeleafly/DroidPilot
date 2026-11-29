@@ -1,10 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">DroidPilot</string>
-    <string name="accessibility_service_label">DroidPilot Automation Bridge</string>
-    <string name="accessibility_service_description">Allows DroidPilot to read on-screen UI hierarchy coordinates, capture screen images (Android 11+), and dispatch touch gestures only while you are connected.</string>
-    <string name="notification_channel_name">DroidPilot Connection</string>
+    <string name="app_name">OmniPilot</string>
+    <string name="accessibility_service_label">OmniPilot Automation Bridge</string>
+    <string name="accessibility_service_description">Allows OmniPilot to read on-screen UI hierarchy coordinates, capture screen images (Android 11+), and dispatch touch gestures only while you are connected.</string>
+    <string name="notification_channel_name">OmniPilot Connection</string>
     <string name="notification_channel_desc">Persistent remote automation status and 1-tap Pause/Disconnect kill switch</string>
-    <string name="confirm_channel_name">DroidPilot Action Approval</string>
+    <string name="confirm_channel_name">OmniPilot Action Approval</string>
     <string name="confirm_channel_desc">Approval prompts for sensitive remote operations</string>
+    <string name="ime_service_label">OmniPilot Keyboard</string>
+    <string name="ime_subtype_label">OmniPilot Remote Input</string>
+    <string name="ime_bar_active">OmniPilot Keyboard Active</string>
+    <string name="ime_switch_keyboard">Switch Keyboard</string>
 </resources>

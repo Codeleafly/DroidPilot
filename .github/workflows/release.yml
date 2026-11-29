@@ -18,12 +18,21 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Verify CLI
+      - name: Verify CLI and Browser Extension
         run: |
           node -e 'const pkg = JSON.parse(require("fs").readFileSync("cli/package.json", "utf8")); if (Object.keys(pkg.dependencies || {}).length !== 0) process.exit(1);'
-          find cli -name "*.js" -print0 | xargs -0 -n1 node --check
-          find cli/test -name "*.test.js" -print0 | xargs -0 node --test
-          node cli/bin/droidpilot.js --help && node cli/bin/droidpilot.js --version
+          if [ -e extension/package.json ] || [ -d cli/node_modules ] || [ -d extension/node_modules ]; then
+            echo "Third-party packages are forbidden in cli/ or extension/"
+            exit 1
+          fi
+          if [ -n "$(find . -name '*.py' -not -path './.git/*')" ]; then
+            echo "Python files are forbidden in this repository"
+            exit 1
+          fi
+          node -e 'const m = JSON.parse(require("fs").readFileSync("extension/manifest.json", "utf8")); if (m.manifest_version !== 3 || m.background?.type !== "module") process.exit(1);'
+          find cli extension -name "*.js" -print0 | xargs -0 -n1 node --check
+          find cli/test extension/test -name "*.test.js" -print0 | xargs -0 node --test
+          node cli/bin/omnipilot.js --help && node cli/bin/omnipilot.js --version
 
       - uses: actions/setup-java@v4
         with:
@@ -34,10 +43,10 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
-      - name: Verify play flavor omits MANAGE_EXTERNAL_STORAGE
+      - name: Verify play and main manifests omit MANAGE_EXTERNAL_STORAGE
         run: |
-          if grep -q "MANAGE_EXTERNAL_STORAGE" android/app/src/play/AndroidManifest.xml; then
-            echo "play flavor must NOT declare MANAGE_EXTERNAL_STORAGE"
+          if grep -rn "MANAGE_EXTERNAL_STORAGE" android/app/src/main/ android/app/src/play/; then
+            echo "main and play flavors must NOT declare MANAGE_EXTERNAL_STORAGE"
             exit 1
           fi
 
@@ -45,8 +54,69 @@ jobs:
         working-directory: android
         run: gradle :app:lintGithubDebug :app:lintPlayDebug :app:testGithubDebugUnitTest :app:testPlayDebugUnitTest --no-daemon
 
-  build-and-release:
+  build-desktop:
     needs: verify
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            goos: windows
+            goarch: amd64
+            cgo: "0"
+            ext: .exe
+          - os: ubuntu-latest
+            goos: linux
+            goarch: amd64
+            cgo: "0"
+            ext: ""
+          - os: ubuntu-latest
+            goos: linux
+            goarch: arm64
+            cgo: "0"
+            ext: ""
+          - os: macos-latest
+            goos: darwin
+            goarch: arm64
+            cgo: "1"
+            ext: ""
+          - os: macos-latest
+            goos: darwin
+            goarch: amd64
+            cgo: "1"
+            ext: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - name: Verify zero external Go dependencies
+        shell: bash
+        run: |
+          if grep -qE '^\s*require\s' desktop/go.mod; then
+            echo "desktop/go.mod must have zero external dependencies"
+            exit 1
+          fi
+
+      - name: Vet, test, and build desktop binary
+        shell: bash
+        working-directory: desktop
+        run: |
+          go vet ./...
+          go test ./...
+          GOOS="${{ matrix.goos }}" GOARCH="${{ matrix.goarch }}" CGO_ENABLED="${{ matrix.cgo }}" go build -trimpath -ldflags="-s -w" -o "omnipilot-agent-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}" ./cmd/omnipilot-agent
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: desktop/omnipilot-agent-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}
+          if-no-files-found: error
+
+  build-and-release:
+    needs: [verify, build-desktop]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -79,16 +149,24 @@ jobs:
         working-directory: android
         run: gradle :app:assembleGithubRelease :app:bundlePlayRelease --no-daemon
 
+      - name: Download desktop artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-*
+          path: dist
+          merge-multiple: true
+
       - name: Package release artifacts and checksums
         run: |
           mkdir -p dist
           cp android/app/build/outputs/apk/github/release/*.apk dist/
           cp android/app/build/outputs/bundle/playRelease/*.aab dist/
-          tar -czf "dist/droidpilot-cli-${{ github.ref_name }}.tar.gz" -C cli .
-          (cd dist && sha256sum *.apk *.aab *.tar.gz > SHA256SUMS.txt)
+          tar -czf "dist/omnipilot-cli-${{ github.ref_name }}.tar.gz" -C cli .
+          (cd extension && zip -r "../dist/omnipilot-browser-extension-${{ github.ref_name }}.zip" . -x "test/*" "test/**")
+          (cd dist && sha256sum * > SHA256SUMS.txt)
           ls -la dist
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "${{ github.ref_name }}" dist/* --title "DroidPilot ${{ github.ref_name }}" --generate-notes
+        run: gh release create "${{ github.ref_name }}" dist/* --title "OmniPilot ${{ github.ref_name }}" --generate-notes

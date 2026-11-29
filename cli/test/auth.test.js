@@ -14,7 +14,7 @@ test('generatePairingCode produces XXXX-XXXX unambiguous format', () => {
   assert.match(code, /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}$/);
 });
 
-test('HMAC challenge-response pairs once, rotates to session token, and rejects reuse of pairing code', () => {
+test('HMAC challenge-response pairs once, rotates to session token, rejects reuse, and supports issuing extra device codes', () => {
   const auth = new AuthManager({ pairingCode: 'K9M4-P2X7', maxChallengeAgeSec: 15 });
   const nowSec = 1_800_000_000;
   const nowMs = nowSec * 1000;
@@ -44,6 +44,17 @@ test('HMAC challenge-response pairs once, rotates to session token, and rejects 
   assert.equal(res3.ok, true);
   assert.equal(res3.reauthenticated, true);
   assert.equal(res3.sessionToken, res1.sessionToken);
+
+  // Issue a new single-use pairing code for a second device (e.g. Windows PC)
+  const code2 = auth.issuePairingCode();
+  assert.equal(auth.getAvailablePairingCount(), 1);
+  const ch4 = auth.createChallenge(nowSec + 3);
+  const winHmac = computeAuthHmac(code2, ch4.nonce, 'win-desktop-1', ch4.serverTs);
+  const res4 = auth.verifyResponse(ch4, { deviceId: 'win-desktop-1', hmac: winHmac }, nowMs + 3000);
+  assert.equal(res4.ok, true);
+  assert.equal(res4.reauthenticated, false);
+  assert.notEqual(res4.sessionToken, res1.sessionToken);
+  assert.equal(auth.getAvailablePairingCount(), 0);
 });
 
 test('rejects expired challenges, invalid HMACs, and enforces backoff after repeated failures', () => {
@@ -80,7 +91,6 @@ test('prevents replay of a previously succeeded challenge nonce and rejects malf
   const first = auth.verifyResponse(ch, { deviceId: 'dev-1', hmac }, nowMs);
   assert.equal(first.ok, true);
 
-  // Replaying the exact same challenge nonce with valid session HMAC must fail
   const sessionSecret = deriveSessionSecret(first.sessionToken);
   const replayHmac = computeAuthHmac(sessionSecret, ch.nonce, 'dev-1', ch.serverTs);
   const replay = auth.verifyResponse(ch, { deviceId: 'dev-1', hmac: replayHmac }, nowMs + 1000);
