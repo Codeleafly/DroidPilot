@@ -73,7 +73,7 @@ OmniPilot/
 ├── cli/
 │   ├── package.json                  # "type": "module", "dependencies": {}, bin: omnipilot & omnic
 │   ├── bin/
-│   │   └── omnipilot.js              # Entrypoint parsing global/subcommand flags across 32 commands
+│   │   └── omnipilot.js              # Entrypoint parsing global/subcommand flags across 33 commands
 │   ├── src/
 │   │   ├── config.js                 # Version, timeouts, limits, ~/.omnipilot/OMNIPILOT_HOME & *_omniC defaults
 │   │   ├── auth/
@@ -91,7 +91,7 @@ OmniPilot/
 │   │       ├── helpers.js            # Flag parsing, JSON/point validation, smart URL builder, IPC dispatch
 │   │       ├── serve.js              # WS + IPC daemon lifecycle, --daemon spawn, --idle-timeout, signals
 │   │       ├── capture.js            # screenshot, ui-tree, audio
-│   │       ├── input.js              # tap, click, move, scroll, swipe, pinch, gesture, gaming, type, key, hotkey
+│   │       ├── input.js              # tap, click, move, scroll, swipe, drag, pinch, gesture, gaming, combo, type, key, hotkey
 │   │       ├── device.js             # pair, devices, status, stop, launch, open-url, windows, clipboard, device-info, shell
 │   │       └── files.js              # files ls / read / write / mkdir
 │   └── test/
@@ -125,7 +125,7 @@ OmniPilot/
 │       │   ├── storage.go            # Root-jailed file bridge blocking .. traversal and escaping/dangling symlinks
 │       │   └── storage_test.go
 │       ├── human/
-│       │   ├── motion.go             # Bezier/Catmull-Rom paths, timing jitter, WAV header & PCM16 silence check
+│       │   ├── motion.go             # Bezier/Catmull-Rom trajectories, easing/tremor/overshoot, wheel inertia, type cadence, WAV PCM16
 │       │   └── motion_test.go
 │       ├── agent/
 │       │   ├── dispatcher.go         # Command router bridging protocol -> Driver/Gate/Files -> CmdResponse/Binary
@@ -135,6 +135,8 @@ OmniPilot/
 │           ├── driver_other.go       # Fallback stub for unsupported OS build targets
 │           ├── helpers_unix.go       # Shared Unix path planning, WAV normalization & shell helpers
 │           ├── helpers_darwin.go     # macOS launch, open-url, pbpaste/pbcopy, avfoundation/sox, osascript
+│           ├── joystick_scheduler.go # Shared joystick trajectory planner & concurrent stick/button scheduler
+│           ├── joystick_scheduler_test.go
 │           ├── driver_windows.go     # Win32 SendInput, InjectTouchInput, GDI PNG, windows list/focus, hotkeys
 │           ├── uia_windows.go        # Windows UI Automation COM walker + EnumChildWindows fallback
 │           ├── audio_windows.go      # WASAPI loopback (`internal`) & waveIn (`mic`) -> 44.1 kHz mono WAV
@@ -252,7 +254,7 @@ Even though one smart URL contains `?code=XXXX-XXXX`, the pairing code never cro
    `{ "type": "auth_response", "deviceId", "deviceName", "platform", "sdkInt?", "osVersion?", "arch?", "appVersion", "capabilities", "hmac" }`.
 5. **Verify & Session Token Rotation (`Server -> Client`):**
    - Server checks `crypto.timingSafeEqual`, rejects replayed nonces (tracking the last `2048` nonces), and applies exponential rate-limit backoff up to `30s` after `>= 3` failed attempts.
-   - Server checks optional `platform` against `SUPPORTED_PLATFORMS = {'android', 'windows', 'linux', 'macos'}`. *(Implementation note: `WindowsDriver.Platform()` returns `"windows"`, `LinuxDriver.Platform()` returns `"linux"`, and Android sends `"android"`, whereas `DarwinDriver.Platform()` and `DarwinNoCgoDriver.Platform()` currently return `"darwin"`, which is not yet aliased to `"macos"` in `cli/src/protocol/schema.js`.)*
+   - Server checks optional `platform` against `SUPPORTED_PLATFORMS = {'android', 'windows', 'linux', 'macos'}`. All companion agents match cleanly: `WindowsDriver.Platform()` returns `"windows"`, `LinuxDriver.Platform()` returns `"linux"`, `DarwinDriver.Platform()` and `DarwinNoCgoDriver.Platform()` return `"macos"`, and Android sends `"android"`.
    - On pairing-code success: server deletes the used `XXXX-XXXX` code immediately, generates a 256-bit random `sessionToken`, stores `sessionSecret = SHA256(sessionToken)` per `deviceId`, and replies `{ "type": "auth_ok", "sessionToken": "<hex>" }`.
    - On reconnect: client signs new server nonces with `SHA256(sessionToken)` without needing a new pairing code.
    - Additional devices: run `omnic pair` (IPC `daemon.pair`) to add another single-use `XXXX-XXXX` code while `serve` stays running.
@@ -280,7 +282,7 @@ Even though one smart URL contains `?code=XXXX-XXXX`, the pairing code never cro
   - Creates a `0600` Unix domain socket at `~/.omnipilot/ipc.sock` (switching to `${os.tmpdir()}/op-<sha256_12>.sock` if path length exceeds `96` bytes, or ephemeral `127.0.0.1` TCP if Unix sockets fail). All IPC requests require constant-time verification of `ipcToken`.
   - IPC control actions: `daemon.status`, `daemon.devices`, `daemon.pair`, `daemon.stop`.
 
-### 5.2 Complete CLI Command Reference (32 Commands)
+### 5.2 Complete CLI Command Reference (33 Commands)
 
 Global flags supported across action commands: `--target <id|platform|name>`, `--timeout <ms>` (default `15000`; `30000` for `files read`, `files write`, and `shell`; auto-scales above `15000` for `audio` and long gestures), `--json`, `-v/--version`, `-h/--help`.
 
@@ -296,19 +298,20 @@ Global flags supported across action commands: `--target <id|platform|name>`, `-
 | **`audio`** | `[--duration 1..60] [--source internal\|mic] [--out-dir ./audio_omniC] [--name <prefix>]` | Records 44.1 kHz mono PCM16 WAV clip (512 KiB WS chunks) |
 | **`tap`** | `--x <int> --y <int> [--duration 50] [--human] [--jitter 0..200]` | Single tap / primary click with optional human variance |
 | **`click`** | `--x <int> --y <int> [--button left\|right\|middle] [--clicks 1..5] [--duration 50] [--human] [--jitter 0..200]` | Desktop multi-button click; maps to tap (`>=600ms` long-press for right) on Android |
-| **`move`** | `(--x <int> --y <int> \| --waypoints '<json>') [--duration 250] [--curve -2000..2000] [--human] [--jitter 0..200]` | Desktop smooth Bezier/Catmull-Rom pointer move; Android `ACTION_ACCESSIBILITY_FOCUS` at coordinates |
-| **`scroll`** | `[--x --y] (--direction up\|down\|left\|right [--amount 1..100] \| --dx -100..100 --dy -100..100) [--duration 200] [--human]` | Desktop mouse wheel/horizontal scroll; Android center/target swipe |
+| **`move`** | `(--x <int> --y <int> \| --waypoints '<json>') [--duration 250] [--curve -2000..2000] [--human] [--jitter 0..200]` | Desktop smooth Bezier/Catmull-Rom pointer move (`--human` adds easing/tremor/overshoot); Android `ACTION_ACCESSIBILITY_FOCUS` at coordinates |
+| **`scroll`** | `[--x --y] (--direction up\|down\|left\|right [--amount 1..100] \| --dx -100..100 --dy -100..100) [--duration 200] [--human]` | Desktop mouse wheel/horizontal scroll (`--human` wheel-inertia deceleration); Android center/target swipe |
 | **`long-press`** | `--x <int> --y <int> [--duration 600] [--human] [--jitter 0..200]` | Sustained press at `(x, y)` |
-| **`swipe`** | `--x1 --y1 --x2 --y2 [--duration 300] [--human] [--curve -2000..2000] [--jitter 0..200]` | Straight or quadratic Bezier swipe / drag |
-| **`pinch`** | `--x --y --scale 0.05..20 [--spread 250] [--duration 350]` | 2-finger zoom on Android / Win32 touch; `Ctrl+Wheel` zoom fallback on Desktop |
+| **`swipe`** | `--x1 --y1 --x2 --y2 [--duration 300] [--hold-start-ms 0..30000] [--hold-end-ms 0..30000] [--human] [--curve -2000..2000] [--jitter 0..200]` | Straight or quadratic Bezier swipe / drag with optional start/end holds (`total <= 60000ms`) |
+| **`drag`** | `--x1 --y1 --x2 --y2 [--duration 300] [--hold-start-ms 150] [--hold-end-ms 100] [--human] [--curve -2000..2000] [--jitter 0..200]` | Drag & drop alias dispatching `swipe` with default precision start/end holds |
+| **`pinch`** | `--x --y --scale 0.05..20 [--spread 250] [--duration 350] [--human]` | 2-finger zoom on Android / Win32 touch; `Ctrl+Wheel` zoom fallback on Desktop (`--human` adds curve/stagger/spread variance) |
 | **`gesture`** | `(--strokes '<json>' \| --segments '<json>') [--smooth]` | Up to 10 concurrent strokes / 20 segments on Android; primary drag on Desktop |
 | **`multi-tap`** | `(--points '<json>' \| --point x,y ...) [--duration 50] [--stagger-ms 0] [--human] [--jitter 0..200]` | Simultaneous 2..10 taps (Android + Win32 touch); sequential clicks on fallback Desktop |
-| **`joystick`** | `--x --y (--angle --distance \| --dx --dy \| --waypoints) [--move-ms 120] [--hold-ms 500] [--buttons '<json>'] [--human] [--jitter 0..200]` | Thumbstick drag+hold (`0`=right, `90`=up) + concurrent buttons (Android) |
+| **`joystick`** | `--x --y (--angle --distance \| --dx --dy \| --waypoints) [--move-ms 120] [--hold-ms 500] [--buttons '<json>'] [--human] [--jitter 0..200]` | Thumbstick drag+hold (`0`=right, `90`=up) + up to 9 concurrent buttons (Android, Win32 touch, synchronized Desktop mouse fallback) |
 | **`two-finger-swipe`** | `--x1 --y1 --x2 --y2 [--spacing 140] [--duration 350] [--human] [--jitter 0..200]` | Parallel 2-finger swipe on Android; primary drag on Desktop |
 | **`rotate`** | `--x --y --angle -720..720 [--radius 200] [--start-angle 0] [--duration 400] [--human]` | Simultaneous 2-finger arc on Android; primary circular drag on Desktop |
-| **`combo`** | `(--steps '<json>' \| --x --y --count 1..50 [--interval-ms 40] [--duration-ms 30] [--jitter] [--human])` | Sequence (`tap`, `click`, `move`, `scroll`, `swipe`, `multi_tap`, `wait`, `key`, `joystick`) or burst (max 50 steps, 60s cap) |
+| **`combo`** | `(--steps '<json>' \| --x --y --count 1..50 [--interval-ms 40] [--duration-ms 30] [--jitter] [--human]) [--repeat 1..20]` | Sequence (`tap`, `click`, `move`, `scroll`, `swipe`, `multi_tap`, `wait`, `key`, `type`, `joystick`) or burst (max 50 steps, `--repeat 1..20`, 60s cap) |
 | **`rapid-tap`** | `--x --y [--count 5] [--interval-ms 40] [--duration-ms 30] [--jitter 0..200] [--human]` | Burst tap shorthand backed by `combo` |
-| **`type`** | `--text "<string>" [--clear] [--submit] [--mode auto\|paste\|step] [--delay-ms 0..2000]` | Text input via IME/Accessibility (Android) or native typing/clipboard paste (Desktop) |
+| **`type`** | `--text "<string>" [--clear] [--submit] [--mode auto\|paste\|step] [--delay-ms 0..2000] [--human]` | Text input via IME/Accessibility (Android) or native typing/clipboard paste (Desktop); `--human` adds realistic typing cadence |
 | **`key`** | `--key <KEY\|MOD+KEY> [--action press\|down\|up] [--repeat 1..50] [--human]` | Single key or up to 5-key combo (`CTRL`, `ALT`, `SHIFT`, `META`, `F1..F24`, media, nav) |
 | **`hotkey`** | `--keys <MOD+KEY> [--action press\|down\|up] [--repeat 1..50] [--human]` | Alias frontend dispatching `key` command |
 | **`launch`** | `(--package <pkg> \| --component <pkg/act> \| --app <name_or_path>) [--args '<json>']` | Starts Android activity/package or desktop app/executable |
@@ -370,7 +373,7 @@ Global flags supported across action commands: `--target <id|platform|name>`, `-
 - **Kill-Switch & Gating (`internal/safety/gate.go`, `internal/agent/dispatcher.go`):**
   - Terminal input listener on all OSes: `'p'`/`"pause"` toggles Pause/Resume; `'q'`/`"quit"`/`"exit"` or `SIGINT`/`SIGTERM` disconnects and exits.
   - Global OS hotkeys (`Ctrl+Alt+P` Pause/Resume, `Ctrl+Alt+Q` Disconnect) run on Windows (`RegisterHotKey`) and macOS (`CGEventTap`); Linux uses terminal + `SIGINT`/`SIGTERM`.
-  - When paused, every command except `device_info` returns `ERR_PAUSED_BY_USER`.
+  - When paused, every command except `device_info` returns `ERR_PAUSED_BY_USER`; toggling pause mid-command closes `Gate.PauseChan()`, cancelling the active `cmdCtx` immediately and returning `ERR_PAUSED_BY_USER` (`internal/human/motion.go` supplies `EaseInOutCubic`, micro-tremor, overshoot+settle, wheel-inertia scroll deceleration, and human typing cadence).
   - When `--allow-shell` is false (default) or user declines dialog, `shell` returns `ERR_USER_DENIED`.
   - `internal/files/storage.go` jails all paths under `--root-dir`, resolving existing segments and parent symlinks to block `..` traversal and escaping or dangling symlinks (`ERR_STORAGE_PERMISSION` / `ERR_INVALID_PAYLOAD`).
 
@@ -380,7 +383,7 @@ Global flags supported across action commands: `--target <id|platform|name>`, `-
 | :--- | :--- | :--- | :--- |
 | **Screen Capture** | Per-Monitor DPI v2 GDI `BitBlt` -> Go PNG | Wayland (`grim`, `gnome-screenshot`, `spectacle`); X11 (`scrot`, `import`, `maim`, `gnome-screenshot`, `spectacle`) | `/usr/sbin/screencapture -x -t png` (`CGDisplayBounds` screen info) |
 | **UI Tree** | COM UI Automation (`uia_windows.go`) + `EnumChildWindows` fallback | AT-SPI2 via `gdbus`, Sway (`swaymsg`), Hyprland (`hyprctl`), X11 (`xwininfo`/`wmctrl`) | `AXUIElement` tree walker via CGo bridge |
-| **Mouse & Touch** | `SendInput` mouse + `InjectTouchInput` (`Pinch`, `MultiTap`) with `Ctrl+Wheel` fallback | X11 (`xdotool`) / Wayland (`ydotool`, `wtype`); `Ctrl+ScrollWheel` pinch | Quartz `CGEvent` cursor, clicks, scroll wheel (`Ctrl+Scroll` pinch) |
+| **Mouse & Touch** | `SendInput` mouse + `InjectTouchInput` (`Pinch`, `MultiTap`, concurrent `Joystick`) with `Ctrl+Wheel` / mouse fallback | X11 (`xdotool`) / Wayland (`ydotool`, `wtype`); `Ctrl+ScrollWheel` pinch; synchronized cursor fallback for `joystick` buttons | Quartz `CGEvent` cursor, clicks, scroll wheel (`Ctrl+Scroll` pinch); synchronized cursor fallback for `joystick` buttons |
 | **Keyboard** | `SendInput` virtual keys + Unicode UTF-16 `KEYEVENTF_UNICODE`, scan/extended flags | X11 `xdotool` / Wayland `wtype` & `ydotool` keycodes; paste via clipboard tools | `CGEventKeyboardSetUnicodeString` + `CGEventCreateKeyboardEvent` (`F1..F20`) |
 | **Windows** | `EnumWindows` / `SetForegroundWindow` + `AttachThreadInput` | `wmctrl` / `xdotool` (X11); `swaymsg` / `hyprctl` (Wayland) | `CGWindowListCopyWindowInfo` + `AXUIElement` / `osascript` / `open -a` |
 | **Audio WAV** | WASAPI loopback (`internal`) & `waveIn` (`mic`) -> 44.1 kHz mono WAV | `pactl` monitor + `parec` / `pw-record` / `ffmpeg` (`internal`); `arecord` too for `mic` | CoreAudio `AudioQueue` (`mic`), `ffmpeg`/`sox` fallback; `avfoundation` virtual loopback (BlackHole/Soundflower/Loopback) + `ffmpeg` for `internal` |
@@ -425,9 +428,10 @@ Global flags supported across action commands: `--target <id|platform|name>`, `-
 ### 8.1 `PilotAccessibilityService`, Gestures & Cross-Platform Action Mappings
 - Declared in `accessibility_service_config.xml` with `canRetrieveWindowContent="true"`, `canPerformGestures="true"`, `canTakeScreenshot="true"` (API 30+), `flagDefault|flagReportViewIds|flagRetrieveInteractiveWindows`.
 - **`GestureEngine.kt` & `ComboEngine.kt`:**
-  - `pinch`: 2 diagonal symmetric `StrokeDescription` paths around `(x, y)` clamped to screen bounds.
+  - `swipe` / `drag`: `buildSwipeSegments` chains optional `drag_start` -> `drag_move` -> hold-end `StrokeDescription` segments (`willContinue`/`continuesFrom`), with `NonCancellable` `releaseActiveContinuations` cleanup on pause, cancel, or dispatch failure.
+  - `pinch`: 2 diagonal symmetric `StrokeDescription` paths around `(x, y)` clamped to screen bounds (`computePinchStrokes` adds center jitter, spread variance, slight quadratic bow, contact stagger, and duration variance when `human` is true).
   - `gesture`: up to 10 concurrent strokes, 20 chained `willContinue`/`continuesFrom` segments, optional Catmull-Rom `--smooth` (60s cap).
-  - `combo` / `rapid-tap`: burst or sequenced steps (`tap`, `click`, `move`, `scroll`, `swipe`, `multi_tap`, `wait`, `key`, `joystick`; max 50 steps, 60s cap, instant pause abort).
+  - `combo` / `rapid-tap`: burst or sequenced steps (`tap`, `click`, `move`, `scroll`, `swipe`, `multi_tap`, `wait`, `key`, `type`, `joystick`; max 50 steps, `repeat 1..20`, 60s total cap, instant pause abort).
 - **Cross-platform pointer & OS command parity:**
   - `click`: `button=left|middle` dispatches tap; `button=right` dispatches `max(durationMs, 600ms)` long-press.
   - `move`: resolves `(x, y)` (or last waypoint) and runs `focusNodeAt(x, y)` (`ACTION_ACCESSIBILITY_FOCUS`) since Android has no OS-wide mouse cursor.
@@ -436,7 +440,7 @@ Global flags supported across action commands: `--target <id|platform|name>`, `-
 - **`ScreenCaptureManager.kt`:** `AccessibilityService.takeScreenshot()` on API 30+ (`auto` / `accessibility`); `MediaProjection` + `VirtualDisplay` + `ImageReader` fallback for `< API 30` or `--method projection`; rejects `--method desktop` with `ERR_INVALID_PAYLOAD`.
 
 ### 8.2 `OmniPilotImeService` (`InputMethodService`) & `KeyCodeMapper`
-- Optional IME declared via `ime_method.xml` and `BIND_INPUT_METHOD`, enabling hardware-equivalent key combos (`CTRL+W`, `CTRL+SHIFT+T`, `ALT+TAB`, `F1..F24`, `down`/`up` key holds, repeat) and reliable `InputConnection` text entry across WebViews, browsers, chat apps, and games.
+- Optional IME declared via `ime_method.xml` and `BIND_INPUT_METHOD`, enabling hardware-equivalent key combos (`CTRL+W`, `CTRL+SHIFT+T`, `ALT+TAB`, `F1..F24`, `down`/`up` key holds, repeat) and reliable `InputConnection` text entry across WebViews, browsers, chat apps, and games; both IME and Accessibility `type` support `--human` step cadence (`GestureEngine.computeHumanTypeStepDelayMs`).
 - **Key dispatch priority (`PilotForegroundService.executeKey`):**
   1. Single `GLOBAL_ACTION_KEYS` with `action=press` (`HOME`, `BACK`, `RECENTS`, `NOTIFICATIONS`, `QUICK_SETTINGS`, `POWER_DIALOG`, `LOCK_SCREEN`, `TAKE_SCREENSHOT`).
   2. Single `MEDIA_KEYS` (`VOLUME_*`, `MEDIA_*`) via `AudioManager`.
@@ -514,7 +518,7 @@ Global flags supported across action commands: `--target <id|platform|name>`, `-
 
 ## 10. Current Milestone Status (`v1.0.0`)
 
-- **CLI (`cli/`):** Pure Node.js ESM multi-device server (`serve`, `pair`, `devices`, `status`, `stop`) and 27 remote commands across capture, input, windows, clipboard, storage, and shell.
-- **Desktop (`desktop/`):** Pure Go `1.24` companion agents implementing native Win32/COM, Linux X11/Wayland/AT-SPI2, and macOS CGo/Apple framework automation (`DarwinDriver` platform string normalization to `"macos"` remains to be aligned with `SUPPORTED_PLATFORMS` before live macOS pairing).
+- **CLI (`cli/`):** Pure Node.js ESM multi-device server (`serve`, `pair`, `devices`, `status`, `stop`) and 28 remote CLI commands across capture, input, windows, clipboard, storage, and shell (33 CLI commands total, mapping cleanly to 28 wire `DEVICE_COMMANDS` methods).
+- **Desktop (`desktop/`):** Pure Go `1.24` companion agents implementing native Win32/COM, Linux X11/Wayland/AT-SPI2, and macOS CGo/Apple framework automation (`WindowsDriver`, `LinuxDriver`, and `DarwinDriver`/`DarwinNoCgoDriver` all align cleanly with `SUPPORTED_PLATFORMS`), human motion/timing (`desktop/internal/human/motion.go`), concurrent joystick button scheduling (`joystick_scheduler.go`), and instant mid-command pause cancellation (`Gate.PauseChan()`).
 - **Android (`android/`):** Kotlin Jetpack Compose app with `AccessibilityService`, optional `OmniPilotImeService` (`InputMethodService`), `MediaProjection` + `AudioPlaybackCapture`, and `github`/`play` storage flavor separation.
 - **CI/CD (`.github/workflows/`):** Automated multi-OS verification and `v*` release packaging across CLI, Desktop (5 targets), and Android (`.apk` + `.aab`).

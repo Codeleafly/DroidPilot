@@ -90,7 +90,7 @@ omnic pair
 omnic devices
 ```
 
-When more than one device is connected, target commands with `--target <deviceId|platform|name>` (e.g., `--target android`, `--target windows`, `--target linux`, or a device ID / name substring).
+When more than one device is connected, target commands with `--target <deviceId|platform|name>` (e.g., `--target android`, `--target windows`, `--target linux`, `--target macos`, or a device ID / name substring).
 
 ### 3. Connect Companion Agents
 
@@ -211,16 +211,17 @@ All action commands accept `--target <id|platform|name>` (for multi-device routi
 - `omnic move (--x <int> --y <int> | --waypoints '[[x,y],...]') [--duration 250] [--curve <-2000..2000>] [--human] [--jitter <0..200>] [--target <dev>] [--json]`
 - `omnic scroll [--x <int> --y <int>] (--direction up|down|left|right [--amount <1..100>] | --dx <-100..100> --dy <-100..100>) [--duration 200] [--human] [--target <dev>] [--json]`
 - `omnic long-press --x <int> --y <int> [--duration 600] [--human] [--jitter <0..200>] [--target <dev>] [--json]`
-- `omnic swipe --x1 <int> --y1 <int> --x2 <int> --y2 <int> [--duration 300] [--human] [--curve <-2000..2000>] [--jitter <0..200>] [--target <dev>] [--json]`
-- `omnic pinch --x <int> --y <int> --scale <0.05..20> [--spread 250] [--duration 350] [--target <dev>] [--json]`
+- `omnic swipe --x1 <int> --y1 <int> --x2 <int> --y2 <int> [--duration 300] [--hold-start-ms 0] [--hold-end-ms 0] [--human] [--curve <-2000..2000>] [--jitter <0..200>] [--target <dev>] [--json]`
+- `omnic drag --x1 <int> --y1 <int> --x2 <int> --y2 <int> [--duration 300] [--hold-start-ms 150] [--hold-end-ms 100] [--human] [--curve <-2000..2000>] [--jitter <0..200>] [--target <dev>] [--json]` *(drag & drop alias for `swipe` with precision start/end holds)*
+- `omnic pinch --x <int> --y <int> --scale <0.05..20> [--spread 250] [--duration 350] [--human] [--target <dev>] [--json]`
 - `omnic gesture (--strokes '<json>' | --segments '<json>') [--smooth] [--target <dev>] [--json]` (Android supports up to 10 concurrent strokes, 20 chained segments with `willContinue`/`continuesFrom` on API 26+, and `--smooth`; Desktop executes the primary stroke path as a mouse drag)
 - `omnic multi-tap (--points '[[x1,y1],[x2,y2],...]' | --point x,y --point x,y ...) [--duration 50] [--stagger-ms 0] [--human] [--jitter <0..200>] [--target <dev>] [--json]`
 - `omnic joystick --x <int> --y <int> (--angle <deg> --distance <px> | --dx <int> --dy <int> | --waypoints '[[x,y],...]') [--move-ms 120] [--hold-ms 500] [--buttons '[{"x":900,"y":1800,"atMs":150,"durationMs":60}]'] [--human] [--jitter <0..200>] [--target <dev>] [--json]` (`--angle`: `0`=right, `90`=up, `180`=left, `270`=down)
 - `omnic two-finger-swipe --x1 <int> --y1 <int> --x2 <int> --y2 <int> [--spacing 140] [--duration 350] [--human] [--jitter <0..200>] [--target <dev>] [--json]`
 - `omnic rotate --x <int> --y <int> --angle <-720..720> [--radius 200] [--start-angle 0] [--duration 400] [--human] [--target <dev>] [--json]`
-- `omnic combo (--steps '<json>' | --x <int> --y <int> --count <1..50> [--interval-ms 40] [--duration-ms 30] [--jitter <0..200>] [--human]) [--target <dev>] [--json]` (sequence of `tap`, `click`, `move`, `scroll`, `swipe`, `multi_tap`, `wait`, `key`, `joystick`; max 50 steps, 60s cap, instant pause/disconnect abort)
+- `omnic combo (--steps '<json>' | --x <int> --y <int> --count <1..50> [--interval-ms 40] [--duration-ms 30] [--jitter <0..200>] [--human]) [--repeat <1..20>] [--target <dev>] [--json]` (sequence of `tap`, `click`, `move`, `scroll`, `swipe`, `multi_tap`, `wait`, `key`, `type`, `joystick`; max 50 steps, `--repeat 1..20`, 60s total duration cap, instant pause/disconnect abort)
 - `omnic rapid-tap --x <int> --y <int> [--count 5] [--interval-ms 40] [--duration-ms 30] [--jitter <0..200>] [--human] [--target <dev>] [--json]`
-- `omnic type --text "<string>" [--clear] [--submit] [--mode auto|paste|step] [--delay-ms <0..2000>] [--target <dev>] [--json]`
+- `omnic type --text "<string>" [--clear] [--submit] [--mode auto|paste|step] [--delay-ms <0..2000>] [--human] [--target <dev>] [--json]`
 - `omnic key --key <KEY|MOD+KEY> [--action press|down|up] [--repeat <1..50>] [--human] [--target <dev>] [--json]`
 - `omnic hotkey --keys <MOD+KEY> [--action press|down|up] [--repeat <1..50>] [--human] [--target <dev>] [--json]`
 
@@ -243,11 +244,12 @@ Supported `key` / `hotkey` tokens (up to 5 keys, modifiers `CTRL`/`LCTRL`/`RCTRL
 - `omnic files mkdir --path "<dir>" [--target <dev>] [--json]`
 
 ### Platform Behavior Notes
-- **`move`**: On Windows/Linux/macOS, moves the OS mouse cursor along a straight, quadratic Bezier (`--curve`), or Catmull-Rom (`--waypoints`) path. On Android (which has no OS-wide Accessibility mouse cursor), `move` resolves `(x, y)` (or the final waypoint) and focuses the deepest visible UI node there via `ACTION_ACCESSIBILITY_FOCUS`.
-- **`scroll`**: On Desktop, moves the cursor to `(x, y)` if specified and emits mouse wheel / horizontal wheel events. On Android, maps `direction`/`amount` or `dx`/`dy` into a touchscreen swipe around `(x, y)` (or screen center).
+- **`move`, `swipe` & `drag`**: On Windows/Linux/macOS, moves or drags the OS cursor along a straight, quadratic Bezier (`--curve`), or Catmull-Rom (`--waypoints`) path. With `--human`, Desktop trajectories apply `EaseInOutCubic` pacing, bell-shaped non-uniform step timing, tapered micro-tremor, gentle curved bow, and subtle overshoot+settle on `>= 180px` moves (`desktop/internal/human/motion.go`). `swipe --hold-start-ms` / `--hold-end-ms` (`0..30000`ms, defaulted to `150`/`100`ms by `drag`) hold the press at start/end before/after dragging — via native button down/up on Desktop or chained `drag_start`/`drag_move` Accessibility segments on Android (with `NonCancellable` continuation release if aborted or paused). On Android (which has no OS-wide Accessibility mouse cursor), `move` resolves `(x, y)` (or the final waypoint) and focuses the deepest visible UI node there via `ACTION_ACCESSIBILITY_FOCUS`.
+- **`scroll`**: On Desktop, moves the cursor to `(x, y)` if specified and emits mouse wheel / horizontal wheel events; `--human` applies wheel-inertia deceleration and pointer jitter. On Android, maps `direction`/`amount` or `dx`/`dy` into a touchscreen swipe around `(x, y)` (or screen center).
 - **`click`**: On Desktop, sends real `left`/`right`/`middle` mouse clicks (`1..5`). On Android, dispatches Accessibility taps (`button=right` defaults to a `>= 600ms` long-press).
-- **`pinch`**: On Android, executes a true 2-finger pinch gesture. On Windows, uses Win32 touch injection (`InjectTouchInput`) when supported and falls back to `Ctrl + MouseWheel` on non-touch desktops. On Linux and macOS, moves to `(x, y)` and executes `Ctrl + ScrollWheel`.
-- **Multi-touch gaming inputs (`multi-tap`, `two-finger-swipe`, `rotate`, `gesture`, `joystick`)**: On Android, all execute as native multi-stroke / chained Accessibility gestures (with up to 9 concurrent buttons on `joystick`). On Desktop, Windows uses `InjectTouchInput` for `multi-tap` when available, while Linux/macOS/non-touch Windows execute sequential clicks (`multi-tap`), primary-stroke left-button drags (`gesture`, `two-finger-swipe`, `joystick`), or a single circular drag (`rotate`).
+- **`pinch`**: On Android, executes a true 2-finger pinch gesture (`--human` adds center jitter, spread variance, slight quadratic finger bow, contact stagger, and duration variance). On Windows, uses Win32 touch injection (`InjectTouchInput`, with `--human` `EaseInOutCubic`, bow drift, and spread variance) when supported and falls back to `Ctrl + MouseWheel` on non-touch desktops (`Ctrl + ScrollWheel` on Linux and macOS, passing `--human` scroll pacing).
+- **`type`**: On Android (IME & Accessibility fallback) and Desktop, `--human` adds natural inter-keystroke cadence (auto-defaulting base delay to `42ms` unless `--mode paste` is set), pausing slightly longer after spaces/tabs/punctuation and before uppercase/digits while slightly accelerating repeated identical characters.
+- **Multi-touch gaming inputs (`multi-tap`, `two-finger-swipe`, `rotate`, `gesture`, `joystick`)**: On Android, all execute as native multi-stroke / chained Accessibility gestures (with up to 9 concurrent buttons on `joystick`). On Desktop, Windows uses `InjectTouchInput` for `multi-tap` and `joystick` (concurrent stick + up to 9 scheduled buttons via `joystick_scheduler.go`) when touch injection is available, while Linux/macOS/non-touch Windows execute sequential clicks (`multi-tap`), primary-stroke left-button drags (`gesture`, `two-finger-swipe`), a single circular drag (`rotate`), or concurrent stick drag + synchronized button clicks (`joystick`).
 - **`screenshot --method`**: On Android, `auto` uses `AccessibilityService.takeScreenshot()` on API 30+ and falls back to `MediaProjection` on `< API 30` (Android rejects `--method desktop` with `ERR_INVALID_PAYLOAD`). Desktop agents always capture via their native desktop backend and report `captureMethod: "desktop"`.
 
 ---
@@ -325,7 +327,7 @@ GitHub Releases (`v*` tags via `.github/workflows/release.yml`) publish:
 - **Zero-Plaintext-Reuse Auth:** Both the Android app and `omnipilot-agent` strip `?code=` from the HTTP upgrade URL before connecting, sign an ephemeral server nonce (`nonce:deviceId:serverTs`) with HMAC-SHA256, and rotate to a per-device 256-bit `sessionToken` (`SHA256(sessionToken)` used on reconnects). Each pairing code is invalidated immediately after first use; `omnic pair` mints additional single-use codes on demand.
 - **Local IPC Token:** One-shot CLI commands authenticate to the local daemon via a per-run random token over a `0600` Unix domain socket (with `127.0.0.1` TCP fallback).
 - **Gated Desktop Shell & Root-Jailed Storage:** `omnipilot-agent` disables `shell` by default (`--allow-shell` required), jails all `files` access inside `--root-dir` (blocking `..` traversal and escaping/dangling symlinks), and prompts for native OS approval before `files.write` and `shell` when `--confirm-sensitive` is active (`true` by default).
-- **On-Device Kill-Switches:** Persistent Android foreground notification offers instant **Pause/Resume** and **Disconnect** actions at all times; Desktop agents provide interactive terminal `p`/`q` controls plus `Ctrl+Alt+P`/`Ctrl+Alt+Q` global hotkeys on Windows and macOS.
+- **On-Device Kill-Switches:** Persistent Android foreground notification offers instant **Pause/Resume** and **Disconnect** actions at all times; Desktop agents provide interactive terminal `p`/`q` controls plus `Ctrl+Alt+P`/`Ctrl+Alt+Q` global hotkeys on Windows and macOS. Triggering Pause aborts in-flight commands immediately (`ERR_PAUSED_BY_USER` via `Gate.PauseChan()` context cancellation on Desktop and `SafetyGate` + `NonCancellable` continuation release on Android).
 
 ---
 
