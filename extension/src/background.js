@@ -3,6 +3,7 @@ import {
   BINARY_CHUNK_SIZE,
   ERROR_CODES,
   ExtensionProtocolError,
+  decodeBinaryFrame,
   deriveSessionSecret,
   detectBrowserInfo,
   encodeBinaryFrame,
@@ -28,6 +29,7 @@ const STORAGE_KEYS = [
   'desiredConnected',
   'sessionToken',
   'sessionEndpoint',
+  'sessionPairingCode',
 ];
 
 const CAPABILITIES = [
@@ -69,6 +71,7 @@ const runtime = {
   desiredConnected: false,
   sessionToken: null,
   sessionEndpoint: null,
+  sessionPairingCode: null,
   connectionState: 'disconnected', // disconnected | connecting | authenticating | connected | reconnecting
   lastError: null,
   recentLogs: [],
@@ -81,6 +84,8 @@ let pingTimer = null;
 let reconnectTimer = null;
 let reconnectAttempt = 0;
 let manualDisconnect = false;
+let connectEpoch = 0;
+let connectQueue = Promise.resolve();
 let confirmQueue = Promise.resolve();
 let activeConfirmWaiter = null;
 let approvalWindowId = null;
@@ -132,6 +137,7 @@ async function persistSettings() {
     desiredConnected: runtime.desiredConnected,
     sessionToken: runtime.sessionToken,
     sessionEndpoint: runtime.sessionEndpoint,
+    sessionPairingCode: runtime.sessionPairingCode,
   });
 }
 
@@ -150,6 +156,7 @@ async function ensureInitialized() {
       runtime.desiredConnected = Boolean(stored.desiredConnected);
       runtime.sessionToken = typeof stored.sessionToken === 'string' ? stored.sessionToken : null;
       runtime.sessionEndpoint = typeof stored.sessionEndpoint === 'string' ? stored.sessionEndpoint : null;
+      runtime.sessionPairingCode = typeof stored.sessionPairingCode === 'string' ? stored.sessionPairingCode : null;
       if (!stored.deviceId) {
         await chrome.storage.local.set({ deviceId: runtime.deviceId });
       }
@@ -264,8 +271,12 @@ function recordLog(summary, ok) {
 
 function sendWsJson(obj) {
   if (!ws || ws.readyState !== WebSocket.OPEN) return false;
-  ws.send(JSON.stringify(obj));
-  return true;
+  try {
+    ws.send(JSON.stringify(obj));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function sendCommandResponse(id, ok, data = null, error = null) {
@@ -326,6 +337,7 @@ function scheduleReconnect() {
 }
 
 async function disconnectWebSocket({ keepDesired = false, error = null } = {}) {
+  connectEpoch += 1;
   clearTimers();
   if (!keepDesired) {
     manualDisconnect = true;
@@ -348,8 +360,18 @@ async function disconnectWebSocket({ keepDesired = false, error = null } = {}) {
   broadcastState();
 }
 
-async function connectWebSocket(rawUrl, { isReconnect = false } = {}) {
+function connectWebSocket(rawUrl, opts = {}) {
+  const run = () => connectWebSocketImpl(rawUrl, opts);
+  const next = connectQueue.then(run, run);
+  connectQueue = next.catch(() => {});
+  return next;
+}
+
+async function connectWebSocketImpl(rawUrl, { isReconnect = false } = {}) {
+  const myEpoch = connectEpoch;
   await ensureInitialized();
+  if (myEpoch !== connectEpoch) return;
+
   const targetUrl = typeof rawUrl === 'string' ? rawUrl.trim() : runtime.connectUrl.trim();
   if (!targetUrl) {
     throw makeErr(ERROR_CODES.ERR_INVALID_PAYLOAD, 'Enter an OmniPilot WebSocket URL first.');
@@ -373,6 +395,16 @@ async function connectWebSocket(rawUrl, { isReconnect = false } = {}) {
     throw makeErr(ERROR_CODES.ERR_USER_DENIED, msg);
   }
 
+  if (
+    !isReconnect &&
+    parsed.pairingCode &&
+    runtime.sessionPairingCode &&
+    parsed.pairingCode !== runtime.sessionPairingCode
+  ) {
+    runtime.sessionToken = null;
+    runtime.sessionPairingCode = null;
+  }
+
   const hasStoredTokenForEndpoint =
     Boolean(runtime.sessionToken) && runtime.sessionEndpoint === parsed.wsEndpointUrl;
   if (!hasStoredTokenForEndpoint && !parsed.pairingCode) {
@@ -393,18 +425,22 @@ async function connectWebSocket(rawUrl, { isReconnect = false } = {}) {
   }
 
   manualDisconnect = false;
+  const activeEpoch = connectEpoch;
   parsedConnect = parsed;
   runtime.connectUrl = targetUrl;
   runtime.desiredConnected = true;
   if (!hasStoredTokenForEndpoint) {
     runtime.sessionToken = null;
     runtime.sessionEndpoint = parsed.wsEndpointUrl;
+    runtime.sessionPairingCode = parsed.pairingCode || null;
   }
   runtime.lastError = null;
   runtime.connectionState = isReconnect ? 'reconnecting' : 'connecting';
   await persistSettings();
+  if (activeEpoch !== connectEpoch) return;
   await updateBadge();
   broadcastState();
+  if (activeEpoch !== connectEpoch) return;
 
   let socket;
   try {
@@ -420,6 +456,8 @@ async function connectWebSocket(rawUrl, { isReconnect = false } = {}) {
 
   ws = socket;
   let authFailed = false;
+  let usedSessionToken = false;
+  let retryWithPairingOnClose = false;
 
   socket.addEventListener('open', () => {
     if (ws !== socket) return;
@@ -458,6 +496,11 @@ async function connectWebSocket(rawUrl, { isReconnect = false } = {}) {
     clearTimers();
     resolvePendingConfirmation(false);
 
+    if (retryWithPairingOnClose && !manualDisconnect && runtime.desiredConnected && runtime.connectUrl) {
+      connectWebSocket(runtime.connectUrl, { isReconnect: false }).catch(() => {});
+      return;
+    }
+
     if (manualDisconnect || authFailed || event.code === 4001 || event.code === 4003) {
       runtime.connectionState = 'disconnected';
       if (authFailed || event.code === 4001) {
@@ -485,9 +528,11 @@ async function connectWebSocket(rawUrl, { isReconnect = false } = {}) {
     } catch {
       return;
     }
+    if (!msg || typeof msg !== 'object') return;
 
     if (msg.type === 'auth_challenge') {
       const useToken = Boolean(runtime.sessionToken) && runtime.sessionEndpoint === parsedConnect?.wsEndpointUrl;
+      usedSessionToken = useToken;
       const secret = useToken
         ? await deriveSessionSecret(runtime.sessionToken)
         : parsedConnect?.pairingCode;
@@ -495,30 +540,42 @@ async function connectWebSocket(rawUrl, { isReconnect = false } = {}) {
       if (!secret) {
         authFailed = true;
         runtime.lastError = 'Missing pairing code or session token.';
-        sock.close(4001, 'Missing credentials');
+        try {
+          sock.close(4001, 'Missing credentials');
+        } catch {
+          // Ignore
+        }
         return;
       }
 
       const hmac = await signAuthChallenge(secret, msg.nonce, runtime.deviceId, msg.serverTs);
-      sock.send(
-        JSON.stringify({
-          type: 'auth_response',
-          deviceId: runtime.deviceId,
-          deviceName: runtime.browserInfo.deviceName,
-          platform: 'browser',
-          osVersion: runtime.browserInfo.osName,
-          arch: 'browser',
-          appVersion: APP_VERSION,
-          capabilities: CAPABILITIES,
-          hmac,
-        }),
-      );
+      if (ws !== sock || sock.readyState !== WebSocket.OPEN) return;
+      try {
+        sock.send(
+          JSON.stringify({
+            type: 'auth_response',
+            deviceId: runtime.deviceId,
+            deviceName: runtime.browserInfo.deviceName,
+            platform: 'browser',
+            osVersion: runtime.browserInfo.osName,
+            arch: 'browser',
+            appVersion: APP_VERSION,
+            capabilities: CAPABILITIES,
+            hmac,
+          }),
+        );
+      } catch {
+        // Close listener handles retry/failure
+      }
       return;
     }
 
     if (msg.type === 'auth_ok') {
       runtime.sessionToken = msg.sessionToken;
       runtime.sessionEndpoint = parsedConnect?.wsEndpointUrl || runtime.sessionEndpoint;
+      if (parsedConnect?.pairingCode) {
+        runtime.sessionPairingCode = parsedConnect.pairingCode;
+      }
       runtime.connectionState = 'connected';
       runtime.lastError = null;
       reconnectAttempt = 0;
@@ -536,8 +593,21 @@ async function connectWebSocket(rawUrl, { isReconnect = false } = {}) {
     }
 
     if (msg.type === 'auth_error') {
+      if (usedSessionToken && parsedConnect?.pairingCode) {
+        retryWithPairingOnClose = true;
+        runtime.sessionToken = null;
+        runtime.sessionPairingCode = null;
+        await persistSettings();
+        try {
+          sock.close(4000, 'Retry with pairing code');
+        } catch {
+          // Ignore
+        }
+        return;
+      }
       authFailed = true;
       runtime.sessionToken = null;
+      runtime.sessionPairingCode = null;
       runtime.desiredConnected = false;
       runtime.lastError = msg.message || msg.code || 'Authentication failed.';
       await persistSettings();
@@ -552,6 +622,7 @@ async function connectWebSocket(rawUrl, { isReconnect = false } = {}) {
     }
 
     if (msg.type === 'cmd_request') {
+      if (typeof msg.id !== 'string' || typeof msg.command !== 'string') return;
       handleCommandRequest(msg).catch((err) => {
         sendCommandResponse(msg.id, false, null, {
           code: err?.code || ERROR_CODES.ERR_INTERNAL,
@@ -762,6 +833,42 @@ function requestConfirmation(title, description, command, timeoutMs = 25_000) {
   return next;
 }
 
+async function normalizeScreenshotPngToViewport(pngBytes, targetWidth, targetHeight) {
+  if (
+    !Number.isFinite(targetWidth) ||
+    !Number.isFinite(targetHeight) ||
+    targetWidth <= 0 ||
+    targetHeight <= 0 ||
+    typeof createImageBitmap !== 'function' ||
+    typeof OffscreenCanvas !== 'function' ||
+    typeof Blob !== 'function'
+  ) {
+    return pngBytes;
+  }
+
+  let bitmap = null;
+  try {
+    bitmap = await createImageBitmap(new Blob([pngBytes], { type: 'image/png' }));
+    if (bitmap.width === targetWidth && bitmap.height === targetHeight) {
+      return pngBytes;
+    }
+    const aspectDiff = Math.abs(bitmap.width / targetWidth - bitmap.height / targetHeight);
+    if (aspectDiff > 0.08) {
+      return pngBytes;
+    }
+    const canvas = new OffscreenCanvas(targetWidth, targetHeight);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return pngBytes;
+    ctx.drawImage(bitmap, 0, 0, targetWidth, targetHeight);
+    const scaledBlob = await canvas.convertToBlob({ type: 'image/png' });
+    return new Uint8Array(await scaledBlob.arrayBuffer());
+  } catch {
+    return pngBytes;
+  } finally {
+    bitmap?.close?.();
+  }
+}
+
 async function handleScreenshotCommand(id, params) {
   const tab = await resolveTargetTab();
   assertTabAutomatable(tab);
@@ -776,29 +883,6 @@ async function handleScreenshotCommand(id, params) {
   const prefix = 'data:image/png;base64,';
   if (typeof dataUrl !== 'string' || !dataUrl.startsWith(prefix)) {
     throw makeErr(ERROR_CODES.ERR_INTERNAL, 'Browser returned unexpected screenshot format.');
-  }
-
-  const pngBytes = base64ToUint8Array(dataUrl.slice(prefix.length));
-  const sha256 = await sha256Hex(pngBytes);
-  const chunks = splitBinaryChunks(pngBytes, BINARY_CHUNK_SIZE);
-  const totalChunks = chunks.length;
-
-  for (let i = 0; i < totalChunks; i++) {
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      throw makeErr(ERROR_CODES.ERR_DEVICE_OFFLINE, 'WebSocket disconnected during screenshot transfer.');
-    }
-    const frame = encodeBinaryFrame(
-      {
-        id,
-        kind: 'screenshot',
-        mime: 'image/png',
-        chunkIndex: i,
-        totalChunks,
-        sha256,
-      },
-      chunks[i],
-    );
-    ws.send(frame);
   }
 
   let uiData = {
@@ -820,9 +904,38 @@ async function handleScreenshotCommand(id, params) {
     // Keep screenshot working even if page script is blocked or mid-navigation
   }
 
+  const screen = uiData.screen || { width: tab.width || 1280, height: tab.height || 720, densityDpi: 96, rotation: 0 };
+  const rawPngBytes = base64ToUint8Array(dataUrl.slice(prefix.length));
+  const pngBytes = await normalizeScreenshotPngToViewport(rawPngBytes, screen.width, screen.height);
+  const sha256 = await sha256Hex(pngBytes);
+  const chunks = splitBinaryChunks(pngBytes, BINARY_CHUNK_SIZE);
+  const totalChunks = chunks.length;
+
+  for (let i = 0; i < totalChunks; i++) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      throw makeErr(ERROR_CODES.ERR_DEVICE_OFFLINE, 'WebSocket disconnected during screenshot transfer.');
+    }
+    const frame = encodeBinaryFrame(
+      {
+        id,
+        kind: 'screenshot',
+        mime: 'image/png',
+        chunkIndex: i,
+        totalChunks,
+        sha256,
+      },
+      chunks[i],
+    );
+    try {
+      ws.send(frame);
+    } catch {
+      throw makeErr(ERROR_CODES.ERR_DEVICE_OFFLINE, 'WebSocket disconnected during screenshot transfer.');
+    }
+  }
+
   return {
     timestamp: uiData.timestamp || new Date().toISOString(),
-    screen: uiData.screen || { width: tab.width || 1280, height: tab.height || 720, densityDpi: 96, rotation: 0 },
+    screen,
     activePackage: uiData.activePackage || safeOrigin(tab.url),
     activeWindow: uiData.activeWindow || tab.title || '',
     url: tab.url || '',
@@ -966,7 +1079,10 @@ async function handleComboCommand(params) {
       } else {
         const tab = await resolveTargetTab();
         assertTabAutomatable(tab);
-        await sendTabCommand(tab.id, step.type, step);
+        const stepPayload = step.type === 'long_press' && step.durationMs === undefined
+          ? { ...step, durationMs: 600 }
+          : step;
+        await sendTabCommand(tab.id, step.type, stepPayload);
       }
     }
   }
@@ -1166,6 +1282,9 @@ async function handleBrowserCommand(params) {
       return { tabId: tab.id };
     }
     case 'eval': {
+      if (typeof params.script !== 'string' || !params.script.trim()) {
+        throw makeErr(ERROR_CODES.ERR_INVALID_PAYLOAD, 'browser eval requires a non-empty script string.');
+      }
       if (!runtime.allowEval) {
         throw makeErr(
           ERROR_CODES.ERR_USER_DENIED,
@@ -1175,7 +1294,7 @@ async function handleBrowserCommand(params) {
       const tab = await resolveTargetTab(params.tabId);
       assertTabAutomatable(tab);
 
-      const preview = String(params.script || '').trim().slice(0, 180);
+      const preview = params.script.trim().slice(0, 180);
       const approved = await requestConfirmation(
         'Allow remote page JS eval?',
         `Tab: ${tab.title || tab.url}\nOrigin: ${safeOrigin(tab.url)}\nScript: ${preview}`,
@@ -1291,7 +1410,6 @@ async function executeCommand(id, command, params = {}) {
       });
     }
     case 'tap':
-    case 'long_press':
     case 'click':
     case 'move':
     case 'scroll':
@@ -1306,6 +1424,14 @@ async function executeCommand(id, command, params = {}) {
       const tab = await resolveTargetTab();
       assertTabAutomatable(tab);
       return sendTabCommand(tab.id, command, params);
+    }
+    case 'long_press': {
+      const tab = await resolveTargetTab();
+      assertTabAutomatable(tab);
+      return sendTabCommand(tab.id, 'long_press', {
+        ...params,
+        durationMs: params.durationMs ?? 600,
+      });
     }
     case 'key':
       return handleKeyCommand(params);

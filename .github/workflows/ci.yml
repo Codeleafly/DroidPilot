@@ -20,17 +20,32 @@ jobs:
         with:
           node-version: ${{ matrix.node-version }}
 
-      - name: Verify zero runtime npm dependencies
+      - name: Verify zero runtime dependencies and zero Python files
         run: |
           node -e 'const pkg = JSON.parse(require("fs").readFileSync("cli/package.json", "utf8")); if (Object.keys(pkg.dependencies || {}).length !== 0) process.exit(1);'
-          if [ -d cli/node_modules ] || [ -d extension/node_modules ]; then
-            echo "node_modules must not exist in cli/ or extension/"
+          if [ -e extension/package.json ] || [ -d cli/node_modules ] || [ -d extension/node_modules ]; then
+            echo "package.json/node_modules must not introduce third-party dependencies in cli/ or extension/"
+            exit 1
+          fi
+          if [ -n "$(find . -name '*.py' -not -path './.git/*')" ]; then
+            echo "Python files are forbidden in this repository"
             exit 1
           fi
 
-      - name: Validate extension MV3 manifest
+      - name: Validate extension MV3 manifest and assets
         run: |
-          node -e 'const m = JSON.parse(require("fs").readFileSync("extension/manifest.json", "utf8")); if (m.manifest_version !== 3 || m.background?.type !== "module") process.exit(1);'
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const m = JSON.parse(fs.readFileSync("extension/manifest.json", "utf8"));
+            if (m.manifest_version !== 3 || m.background?.type !== "module") process.exit(1);
+            for (const rel of Object.values(m.icons || {})) {
+              if (!fs.existsSync(path.join("extension", rel))) {
+                console.error("Missing extension icon:", rel);
+                process.exit(1);
+              }
+            }
+          '
 
       - name: Syntax check CLI and Extension JS modules
         run: find cli extension -name "*.js" -print0 | xargs -0 -n1 node --check
@@ -88,10 +103,10 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
-      - name: Verify play flavor omits MANAGE_EXTERNAL_STORAGE
+      - name: Verify play and main manifests omit MANAGE_EXTERNAL_STORAGE
         run: |
-          if grep -q "MANAGE_EXTERNAL_STORAGE" android/app/src/play/AndroidManifest.xml; then
-            echo "play flavor must NOT declare MANAGE_EXTERNAL_STORAGE"
+          if grep -rn "MANAGE_EXTERNAL_STORAGE" android/app/src/main/ android/app/src/play/; then
+            echo "main and play flavors must NOT declare MANAGE_EXTERNAL_STORAGE"
             exit 1
           fi
 

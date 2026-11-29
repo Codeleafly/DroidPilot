@@ -1708,7 +1708,9 @@ func (d *LinuxDriver) KeyCombo(ctx context.Context, p protocol.KeyParams) error 
 						break
 					}
 					if r < repeat-1 {
-						_ = sleepCtx(ctx, 35*time.Millisecond)
+						if err := sleepCtx(ctx, 35*time.Millisecond); err != nil {
+							return err
+						}
 					}
 				}
 				if ok {

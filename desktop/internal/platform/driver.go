@@ -2,6 +2,9 @@ package platform
 
 import (
 	"context"
+	"fmt"
+	"strconv"
+	"strings"
 
 	"github.com/Codeleafly/OmniPilot/desktop/internal/protocol"
 )
@@ -42,4 +45,42 @@ type Driver interface {
 
 	RecordAudioWAV(ctx context.Context, durationSec int, source string) (protocol.AudioCaptureResult, error)
 	RunShell(ctx context.Context, p protocol.ShellParams) (protocol.ShellResult, error)
+}
+
+func normalizeWindowID(id string) string {
+	s := strings.ToLower(strings.TrimSpace(id))
+	if strings.HasPrefix(s, "0x") {
+		if v, err := strconv.ParseUint(s[2:], 16, 64); err == nil {
+			return fmt.Sprintf("0x%x", v)
+		}
+	} else if v, err := strconv.ParseUint(s, 10, 64); err == nil {
+		return fmt.Sprintf("0x%x", v)
+	}
+	return s
+}
+
+func matchWindow(wins []protocol.WindowInfoDto, p protocol.WindowsParams) (protocol.WindowInfoDto, bool) {
+	wantID := strings.TrimSpace(p.ID)
+	wantNormID := normalizeWindowID(wantID)
+	wantTitle := strings.ToLower(strings.TrimSpace(p.Title))
+
+	for _, w := range wins {
+		if wantID != "" && (strings.EqualFold(strings.TrimSpace(w.ID), wantID) || normalizeWindowID(w.ID) == wantNormID) {
+			return w, true
+		}
+		if p.PID > 0 && w.PID == p.PID {
+			return w, true
+		}
+		if wantTitle != "" && strings.Contains(strings.ToLower(w.Title), wantTitle) {
+			return w, true
+		}
+	}
+	if wantTitle != "" {
+		for _, w := range wins {
+			if w.AppName != "" && strings.Contains(strings.ToLower(w.AppName), wantTitle) {
+				return w, true
+			}
+		}
+	}
+	return protocol.WindowInfoDto{}, false
 }

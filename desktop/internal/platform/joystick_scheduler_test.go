@@ -127,3 +127,22 @@ func TestJoystickSchedulerCancelAndErrorAbort(t *testing.T) {
 		t.Fatalf("expected boom error from button to abort stick promptly, got %v", err2)
 	}
 }
+
+func TestNormalizeAndMatchWindow(t *testing.T) {
+	if got := normalizeWindowID(" 0x004A "); got != "0x4a" {
+		t.Fatalf("expected 0x4a, got %q", got)
+	}
+	if got := normalizeWindowID("74"); got != "0x4a" {
+		t.Fatalf("expected decimal 74 -> 0x4a, got %q", got)
+	}
+	wins := []protocol.WindowInfoDto{
+		{ID: "0x0010", PID: 1001, Title: "Terminal - bash", AppName: "kitty"},
+		{ID: "0x002a", PID: 2002, Title: "Inbox", AppName: "Thunderbird"},
+	}
+	if w, ok := matchWindow(wins, protocol.WindowsParams{ID: "42"}); !ok || w.PID != 2002 {
+		t.Fatalf("expected decimal ID 42 to match 0x002a, got ok=%v %+v", ok, w)
+	}
+	if w, ok := matchWindow(wins, protocol.WindowsParams{Title: "thunderbird"}); !ok || w.ID != "0x002a" {
+		t.Fatalf("expected AppName fallback match, got ok=%v %+v", ok, w)
+	}
+}

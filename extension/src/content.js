@@ -14,6 +14,24 @@
     return { ok: false, error: { code, message } };
   }
 
+  function invalidPayload(message) {
+    return Object.assign(new Error(message), { code: 'ERR_INVALID_PAYLOAD' });
+  }
+
+  function requireFiniteNum(value, label) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      throw invalidPayload(`${label} must be a finite number.`);
+    }
+    return value;
+  }
+
+  function requirePointPair(pt, label) {
+    if (!Array.isArray(pt) || pt.length < 2) {
+      throw invalidPayload(`${label} must be a [x, y] coordinate pair.`);
+    }
+    return [requireFiniteNum(pt[0], `${label}[0]`), requireFiniteNum(pt[1], `${label}[1]`)];
+  }
+
   function clamp(v, lo, hi) {
     if (!Number.isFinite(v)) return lo;
     return Math.max(lo, Math.min(hi, v));
@@ -521,10 +539,15 @@
   }
 
   async function handleTapOrClick(params, token) {
+    requireFiniteNum(params?.x, 'x');
+    requireFiniteNum(params?.y, 'y');
     const { width: vw, height: vh } = getViewportMetrics();
     const human = Boolean(params.human);
     const jitter = effectiveJitter(human, params.jitter, 3);
     const buttonName = params.button || 'left';
+    if (!['left', 'middle', 'right'].includes(buttonName)) {
+      throw invalidPayload(`Unsupported mouse button "${buttonName}".`);
+    }
     const bCode = buttonCode(buttonName);
     const bMask = buttonMask(buttonName);
     const clicks = clamp(params.clicks ?? 1, 1, 5);
@@ -600,6 +623,20 @@
   }
 
   async function handleMove(params, token) {
+    const hasWaypoints = params?.waypoints !== undefined;
+    const hasXY = params?.x !== undefined || params?.y !== undefined;
+    if (!hasWaypoints && !hasXY) {
+      throw invalidPayload('move requires (x, y) or waypoints.');
+    }
+    if (hasWaypoints) {
+      if (!Array.isArray(params.waypoints) || params.waypoints.length === 0) {
+        throw invalidPayload('move waypoints must be a non-empty array of [x, y].');
+      }
+      params.waypoints.forEach((pt, idx) => requirePointPair(pt, `waypoints[${idx}]`));
+    } else {
+      requireFiniteNum(params?.x, 'x');
+      requireFiniteNum(params?.y, 'y');
+    }
     const { width: vw, height: vh } = getViewportMetrics();
     const human = Boolean(params.human);
     const jitter = effectiveJitter(human, params.jitter, 3);
@@ -654,6 +691,16 @@
   }
 
   async function handleScroll(params, token) {
+    if (params?.direction !== undefined && !['up', 'down', 'left', 'right'].includes(params.direction)) {
+      throw invalidPayload(`Unsupported scroll direction "${params.direction}".`);
+    }
+    if (!params?.direction && params?.dx === undefined && params?.dy === undefined) {
+      throw invalidPayload('scroll requires direction or dx/dy.');
+    }
+    if (params.x !== undefined) requireFiniteNum(params.x, 'x');
+    if (params.y !== undefined) requireFiniteNum(params.y, 'y');
+    if (params.dx !== undefined) requireFiniteNum(params.dx, 'dx');
+    if (params.dy !== undefined) requireFiniteNum(params.dy, 'dy');
     const { width: vw, height: vh } = getViewportMetrics();
     const sx = params.x !== undefined ? clamp(params.x, 0, vw - 1) : Math.round(vw / 2);
     const sy = params.y !== undefined ? clamp(params.y, 0, vh - 1) : Math.round(vh / 2);
@@ -724,6 +771,10 @@
   }
 
   async function handleSwipe(params, token) {
+    requireFiniteNum(params?.x1, 'x1');
+    requireFiniteNum(params?.y1, 'y1');
+    requireFiniteNum(params?.x2, 'x2');
+    requireFiniteNum(params?.y2, 'y2');
     const { width: vw, height: vh } = getViewportMetrics();
     const human = Boolean(params.human);
     const jitter = effectiveJitter(human, params.jitter, 4);
@@ -818,6 +869,16 @@
   }
 
   async function executeMultiStrokes(strokes, vw, vh, token) {
+    if (!Array.isArray(strokes) || strokes.length === 0) {
+      throw invalidPayload('Expected a non-empty array of gesture strokes.');
+    }
+    for (let i = 0; i < strokes.length; i++) {
+      const s = strokes[i];
+      if (!Array.isArray(s?.points) || s.points.length === 0) {
+        throw invalidPayload(`strokes[${i}].points must be a non-empty array of [x, y].`);
+      }
+      s.points.forEach((pt, j) => requirePointPair(pt, `strokes[${i}].points[${j}]`));
+    }
     const totalEndMs = strokes.reduce((m, s) => Math.max(m, (s.startMs ?? 0) + (s.durationMs ?? 300)), 0);
     const frameMs = 16;
     const totalFrames = Math.max(2, Math.ceil(totalEndMs / frameMs));
@@ -909,6 +970,12 @@
   }
 
   async function handlePinch(params, token) {
+    requireFiniteNum(params?.x, 'x');
+    requireFiniteNum(params?.y, 'y');
+    requireFiniteNum(params?.scale, 'scale');
+    if (params.scale <= 0) {
+      throw invalidPayload('pinch scale must be > 0.');
+    }
     const { width: vw, height: vh } = getViewportMetrics();
     const human = Boolean(params.human);
     const spread = params.spread ?? 250;
@@ -942,6 +1009,10 @@
   }
 
   async function handleMultiTap(params, token) {
+    if (!Array.isArray(params?.points) || params.points.length < 2) {
+      throw invalidPayload('multi_tap requires at least 2 [x, y] points.');
+    }
+    params.points.forEach((pt, idx) => requirePointPair(pt, `points[${idx}]`));
     const { width: vw, height: vh } = getViewportMetrics();
     const human = Boolean(params.human);
     const jitter = effectiveJitter(human, params.jitter, 3);
@@ -957,6 +1028,10 @@
   }
 
   async function handleTwoFingerSwipe(params, token) {
+    requireFiniteNum(params?.x1, 'x1');
+    requireFiniteNum(params?.y1, 'y1');
+    requireFiniteNum(params?.x2, 'x2');
+    requireFiniteNum(params?.y2, 'y2');
     const { width: vw, height: vh } = getViewportMetrics();
     const human = Boolean(params.human);
     const jitter = effectiveJitter(human, params.jitter, 3);
@@ -986,6 +1061,12 @@
   }
 
   async function handleRotate(params, token) {
+    requireFiniteNum(params?.x, 'x');
+    requireFiniteNum(params?.y, 'y');
+    requireFiniteNum(params?.angle, 'angle');
+    if (params.angle === 0) {
+      throw invalidPayload('rotate angle must be non-zero.');
+    }
     const { width: vw, height: vh } = getViewportMetrics();
     const human = Boolean(params.human);
     const radius = params.radius ?? 200;
@@ -1014,6 +1095,14 @@
   }
 
   async function handleJoystick(params, token) {
+    requireFiniteNum(params?.x, 'x');
+    requireFiniteNum(params?.y, 'y');
+    if (params.waypoints !== undefined) {
+      if (!Array.isArray(params.waypoints) || params.waypoints.length === 0) {
+        throw invalidPayload('joystick waypoints must be a non-empty array of [x, y].');
+      }
+      params.waypoints.forEach((pt, idx) => requirePointPair(pt, `waypoints[${idx}]`));
+    }
     const { width: vw, height: vh } = getViewportMetrics();
     const human = Boolean(params.human);
     const jitter = effectiveJitter(human, params.jitter, 3);
@@ -1053,18 +1142,18 @@
 
   async function handleGesture(params, token) {
     const { width: vw, height: vh } = getViewportMetrics();
-    if (Array.isArray(params.strokes)) {
+    if (Array.isArray(params?.strokes)) {
       await executeMultiStrokes(params.strokes, vw, vh, token);
       return { strokes: params.strokes.length };
     }
-    if (Array.isArray(params.segments)) {
+    if (Array.isArray(params?.segments) && params.segments.length > 0) {
       for (const seg of params.segments) {
         ensureNotAborted(token);
-        await executeMultiStrokes(seg.strokes, vw, vh, token);
+        await executeMultiStrokes(seg?.strokes, vw, vh, token);
       }
       return { segments: params.segments.length };
     }
-    throw Object.assign(new Error('gesture requires strokes or segments.'), { code: 'ERR_INVALID_PAYLOAD' });
+    throw invalidPayload('gesture requires non-empty strokes or segments.');
   }
 
   function setNativeControlValue(el, nextValue) {
@@ -1206,6 +1295,9 @@
   }
 
   async function handleType(params, token) {
+    if (typeof params?.text !== 'string') {
+      throw invalidPayload('type requires string "text".');
+    }
     const el = deepActiveElement();
     if (!isElementEditable(el)) {
       return makeError(
@@ -1273,7 +1365,7 @@
 
   function focusAdjacentElement(backward) {
     const focusables = Array.from(
-      document.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"]), [contenteditable="true"]'),
+      document.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"]), [contenteditable]:not([contenteditable="false"])'),
     ).filter((el) => el.offsetParent !== null || window.getComputedStyle(el).position === 'fixed');
     if (!focusables.length) return;
     const cur = deepActiveElement();

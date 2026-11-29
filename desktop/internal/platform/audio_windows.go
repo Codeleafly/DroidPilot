@@ -97,7 +97,6 @@ func recordMicWaveIn(ctx context.Context, durationSec int) (protocol.AudioCaptur
 	if mmres != 0 || hWaveIn == 0 {
 		return protocol.AudioCaptureResult{}, fmt.Errorf("waveInOpen mic failed (mmresult=%d)", mmres)
 	}
-	defer procWaveInClose.Call(hWaveIn)
 
 	targetBytes := sampleRate * channels * (bits / 8) * durationSec
 	buf := make([]byte, targetBytes)

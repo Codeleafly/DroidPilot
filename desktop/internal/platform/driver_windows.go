@@ -1354,28 +1354,42 @@ func (d *WindowsDriver) KeyCombo(ctx context.Context, p protocol.KeyParams) erro
 				}
 			}
 		default: // "press"
+			held := make([]vkSpec, 0, len(specs))
 			for _, sp := range specs {
 				fl := uint32(0)
 				if sp.ext {
 					fl |= keyEventfExtendedKey
 				}
 				if err := sendKeybdInput(sp.vk, 0, fl); err != nil {
+					for i := len(held) - 1; i >= 0; i-- {
+						ufl := uint32(keyEventfKeyUp)
+						if held[i].ext {
+							ufl |= keyEventfExtendedKey
+						}
+						_ = sendKeybdInput(held[i].vk, 0, ufl)
+					}
 					return err
 				}
+				held = append(held, sp)
 			}
-			time.Sleep(20 * time.Millisecond)
-			for i := len(specs) - 1; i >= 0; i-- {
+			holdErr := sleepCtx(ctx, 20*time.Millisecond)
+			for i := len(held) - 1; i >= 0; i-- {
 				fl := uint32(keyEventfKeyUp)
-				if specs[i].ext {
+				if held[i].ext {
 					fl |= keyEventfExtendedKey
 				}
-				if err := sendKeybdInput(specs[i].vk, 0, fl); err != nil {
-					return err
+				if err := sendKeybdInput(held[i].vk, 0, fl); err != nil && holdErr == nil {
+					holdErr = err
 				}
+			}
+			if holdErr != nil {
+				return holdErr
 			}
 		}
 		if r < repeat-1 {
-			time.Sleep(35 * time.Millisecond)
+			if err := sleepCtx(ctx, 35*time.Millisecond); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -1460,23 +1474,8 @@ func (d *WindowsDriver) FocusWindow(ctx context.Context, p protocol.WindowsParam
 	if err != nil {
 		return protocol.WindowInfoDto{}, err
 	}
-	var match *protocol.WindowInfoDto
-	for i := range wins {
-		w := &wins[i]
-		if p.ID != "" && strings.EqualFold(w.ID, strings.TrimSpace(p.ID)) {
-			match = w
-			break
-		}
-		if p.PID > 0 && w.PID == p.PID {
-			match = w
-			break
-		}
-		if p.Title != "" && strings.Contains(strings.ToLower(w.Title), strings.ToLower(p.Title)) {
-			match = w
-			break
-		}
-	}
-	if match == nil {
+	match, ok := matchWindow(wins, p)
+	if !ok {
 		return protocol.WindowInfoDto{}, fmt.Errorf("%w: matching window not found", protocol.CauseTargetNotFound)
 	}
 
@@ -1502,7 +1501,7 @@ func (d *WindowsDriver) FocusWindow(ctx context.Context, p protocol.WindowsParam
 	_, _, _ = procBringWindowToTop.Call(hwnd)
 	_, _, _ = procSetForegroundWindow.Call(hwnd)
 	match.Focused = true
-	return *match, nil
+	return match, nil
 }
 
 func openClipboardWithRetry(ctx context.Context) bool {
