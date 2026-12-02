@@ -168,6 +168,37 @@ class CommandValidatorTest {
         assertThrows(IllegalArgumentException::class.java) {
             CommandValidator.parseScreenshot(obj("""{"method":"telepathy"}"""))
         }
+        assertEquals("webview", CommandValidator.parseScreenshot(obj("""{"method":"webview","includeUi":true}""")).method)
+        assertEquals("browser", CommandValidator.parseScreenshot(obj("""{"method":"browser"}""")).method)
+
+        assertEquals("https://example.com", CommandValidator.parseOpenUrl(obj("""{"url":"https://example.com"}""")))
+        assertThrows(IllegalArgumentException::class.java) {
+            CommandValidator.parseOpenUrl(obj("""{"url":"javascript:alert(1)"}"""))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            CommandValidator.parseOpenUrl(obj("""{"url":"file:///etc/passwd"}"""))
+        }
+
+        assertEquals("tabs", CommandValidator.parseBrowser(obj("""{"action":"tabs"}""")).action)
+        val newTab = CommandValidator.parseBrowser(obj("""{"action":"new-tab","url":"https://example.org"}"""))
+        assertEquals("new-tab", newTab.action)
+        assertEquals("https://example.org", newTab.url)
+        val evalCmd = CommandValidator.parseBrowser(obj("""{"action":"eval","tabId":2,"script":"document.title"}"""))
+        assertEquals("eval", evalCmd.action)
+        assertEquals(2, evalCmd.tabId)
+        assertEquals("document.title", evalCmd.script)
+        assertThrows(IllegalArgumentException::class.java) {
+            CommandValidator.parseBrowser(obj("""{"action":"cookies"}"""))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            CommandValidator.parseBrowser(obj("""{"action":"new-tab","url":"intent://scan"}"""))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            CommandValidator.parseBrowser(obj("""{"action":"eval","script":"   "}"""))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            CommandValidator.parseBrowser(obj("""{"action":"close-tab","tabId":0}"""))
+        }
         assertThrows(IllegalArgumentException::class.java) {
             CommandValidator.parseAudio(obj("""{"durationSec":90,"source":"internal"}"""))
         }
@@ -269,6 +300,10 @@ class CommandValidatorTest {
         val ty = CommandValidator.parseType(obj("""{"text":"hello","human":true}"""))
         assertTrue(ty.human)
         assertEquals("auto", ty.mode)
+        assertEquals(42L, ty.delayMs)
+
+        val tyPasteHuman = CommandValidator.parseType(obj("""{"text":"hello","mode":"paste","human":true}"""))
+        assertEquals(0L, tyPasteHuman.delayMs)
 
         val comboItems = CommandValidator.parseCombo(
             obj("""{"steps":[{"type":"tap","x":50,"y":60},{"type":"type","text":"gg","human":true,"submit":true},{"type":"swipe","x1":10,"y1":20,"x2":100,"y2":200,"holdStartMs":120,"holdEndMs":80}],"repeat":3}"""),

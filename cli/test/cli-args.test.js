@@ -48,6 +48,7 @@ test('prints --help and --version cleanly including cross-platform and gaming co
   const shotHelp = await runCli(['screenshot', '--help']);
   assert.equal(shotHelp.code, 0);
   assert.match(shotHelp.stdout, /--out-dir/);
+  assert.match(shotHelp.stdout, /webview/);
 
   const joyHelp = await runCli(['joystick', '--help']);
   assert.equal(joyHelp.code, 0);
@@ -311,6 +312,20 @@ test('validates CLI arguments, negative numeric flags, and emits structured --js
     );
     assert.equal(validBrowserEval.code, 1);
     assert.equal(JSON.parse(validBrowserEval.stdout).error.code, ERROR_CODES.ERR_DAEMON_NOT_RUNNING);
+
+    const validWebviewShot = await runCli(
+      ['screenshot', '--target', 'android', '--method', 'webview', '--json'],
+      { OMNIPILOT_HOME: emptyHome },
+    );
+    assert.equal(validWebviewShot.code, 1);
+    assert.equal(JSON.parse(validWebviewShot.stdout).error.code, ERROR_CODES.ERR_DAEMON_NOT_RUNNING);
+
+    const invalidShotMethod = await runCli(
+      ['screenshot', '--method', 'telepathy', '--json'],
+      { OMNIPILOT_HOME: emptyHome },
+    );
+    assert.equal(invalidShotMethod.code, 2);
+    assert.equal(JSON.parse(invalidShotMethod.stdout).error.code, ERROR_CODES.ERR_INVALID_PAYLOAD);
   } finally {
     await fs.rm(emptyHome, { recursive: true, force: true });
   }

@@ -648,7 +648,7 @@ func dialWebSocket(endpointURL string) (net.Conn, *bufio.Reader, []byte, error) 
 	reqBuf.WriteString("Connection: Upgrade\r\n")
 	reqBuf.WriteString("Sec-WebSocket-Version: 13\r\n")
 	reqBuf.WriteString(fmt.Sprintf("Sec-WebSocket-Key: %s\r\n", wsKey))
-	reqBuf.WriteString("User-Agent: OmniPilot-Agent/1.0.0\r\n\r\n")
+	reqBuf.WriteString(fmt.Sprintf("User-Agent: OmniPilot-Agent/%s\r\n\r\n", protocol.AppVersion))
 
 	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 	if _, err := io.WriteString(conn, reqBuf.String()); err != nil {

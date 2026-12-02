@@ -238,7 +238,11 @@ object ComboPlanner {
                     require(effMode in CommandValidator.TYPE_MODES) {
                         "steps[$idx] invalid type mode '$effMode'."
                     }
-                    val d = step.delayMs ?: if (effMode == "step") 35L else 0L
+                    val d = step.delayMs ?: when {
+                        effMode == "step" -> 35L
+                        effMode != "paste" && step.human -> 42L
+                        else -> 0L
+                    }
                     require(d in 0L..2_000L) { "steps[$idx] delayMs must be in 0..2000." }
                 }
                 "joystick" -> {

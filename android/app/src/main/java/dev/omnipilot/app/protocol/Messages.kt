@@ -19,6 +19,7 @@ object ProtocolJson {
 object ErrorCodes {
     const val ERR_AUTH_FAILED = "ERR_AUTH_FAILED"
     const val ERR_DEVICE_OFFLINE = "ERR_DEVICE_OFFLINE"
+    const val ERR_TARGET_NOT_FOUND = "ERR_TARGET_NOT_FOUND"
     const val ERR_PAUSED_BY_USER = "ERR_PAUSED_BY_USER"
     const val ERR_USER_DENIED = "ERR_USER_DENIED"
     const val ERR_ACCESSIBILITY_DISABLED = "ERR_ACCESSIBILITY_DISABLED"
@@ -57,8 +58,14 @@ object Capabilities {
         "audio",
     )
 
-    fun android(imeActive: Boolean = false): List<String> {
-        return if (imeActive) BASE_ANDROID + "ime" else BASE_ANDROID
+    private val WEBVIEW_CAPABILITIES = listOf("browser", "webview")
+
+    fun android(imeActive: Boolean = false, webviewEnabled: Boolean = true): List<String> {
+        return buildList {
+            addAll(BASE_ANDROID)
+            if (webviewEnabled) addAll(WEBVIEW_CAPABILITIES)
+            if (imeActive) add("ime")
+        }
     }
 }
 
@@ -120,6 +127,10 @@ data class PermissionsState(
     val notification: Boolean,
     val imeEnabled: Boolean = false,
     val imeActive: Boolean = false,
+    val webview: Boolean = true,
+    val browser: Boolean = true,
+    val evalAllowed: Boolean = false,
+    val automationMode: String = "auto",
 )
 
 @Serializable
