@@ -67,7 +67,22 @@ Unlike agents that embed an LLM inside each client, OmniPilot cleanly separates 
 OmniPilot/
 ├── AGENTS.md                         # AI engineering rules, build/test policy & safety invariants
 ├── PLAN.md                           # This architectural & protocol blueprint
-├── README.md                         # Quickstart, setup for all 5 platforms, CLI & security docs
+├── README.md                         # Quickstart, doc index, CLI overview & security summary
+├── .agents/
+│   └── skills/
+│       └── omnipilot/                # Portable agentskills.io skill (zero .py files)
+│           ├── SKILL.md              # Frontmatter metadata + core perceive-act workflow
+│           └── references/
+│               ├── mobile-control.md # Android Native vs In-App WebView & IME reference
+│               ├── cli-playbook.md   # Multi-platform CLI automation recipes
+│               └── error-recovery.md # ERR_* recovery matrix & CAPTCHA safety rules
+├── docs/
+│   ├── GETTING_STARTED.md            # Install, daemon setup, device pairing & VPS wss:// proxy
+│   ├── AI_AGENT_GUIDE.md             # End-to-end guide for Antigravity, Claude Code, Codex, Gemini CLI
+│   ├── CLI_REFERENCE.md              # Full 34-command & flag-by-flag reference
+│   ├── ANDROID_GUIDE.md              # Hybrid routing, permissions, WebView engine & build flavors
+│   ├── DESKTOP_AND_BROWSER_GUIDE.md  # Win/Linux/macOS agent & Chromium MV3 Extension guide
+│   └── TROUBLESHOOTING_AND_SECURITY.md # Security model, 17 error codes & FAQ
 ├── .gitignore                        # Ignores .omnipilot/, capture/output dirs, keystores, Gradle outputs
 ├── .github/
 │   └── workflows/
@@ -616,6 +631,7 @@ Global flags supported across action commands: `--target <id|platform|name>`, `-
 - **Desktop (`desktop/`):** Pure Go `1.24` companion agents implementing native Win32/COM, Linux X11/Wayland/AT-SPI2, and macOS CGo/Apple framework automation, human motion/timing (`desktop/internal/human/motion.go`), concurrent joystick button scheduling (`joystick_scheduler.go`), root-jailed files, gated shell (`--allow-shell`), and instant mid-command pause cancellation (`Gate.PauseChan()`).
 - **Android Core (`android/`):** Kotlin Jetpack Compose app with `AccessibilityService`, optional `OmniPilotImeService` (`InputMethodService`), `MediaProjection` + `AudioPlaybackCapture`, and `github`/`play` storage flavor separation.
 - **CI/CD (`.github/workflows/`):** Automated 5-platform verification and `v*` release packaging across CLI, Browser Extension, Desktop (5 targets), and Android (`.apk` + `.aab`).
+- **Agent Skill & Multi-File Docs (`.agents/skills/omnipilot/`, `docs/`):** `agentskills.io`-compliant `SKILL.md` + `references/` (zero `.py` files) alongside dedicated guides for Getting Started, AI Agents, CLI Reference, Android, Desktop/Browser, and Troubleshooting/Security.
 
 ### Post-v1.0.1 Roadmap (Not Yet Implemented)
 - Cross-origin iframe UI/input coordination (`all_frames` frame bridge) and Firefox / Safari WebExtension distribution for `extension/`.

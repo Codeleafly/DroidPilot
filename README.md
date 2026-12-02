@@ -9,6 +9,20 @@ OmniPilot separates **eyes and hands** from agent reasoning across five target p
 - **`extension/` (OmniPilot Browser Bridge)**: Zero-dependency Chromium **Manifest V3** browser extension (`platform: "browser"`, `v1.0.1`) for Chrome, Edge, Brave, Opera, and Vivaldi providing DOM UI coordinate extraction, HiDPI viewport screenshots, pointer/keyboard dispatch, tab & navigation controls (`windows` and `browser`), opt-in gated page `eval`, and an on-popup kill-switch.
 - **`desktop/` (`omnipilot-agent`)**: Zero-dependency Go (`1.24`) companion agent (`v1.0.1`) for **Windows**, **Linux**, and **macOS** sharing a pure-stdlib WebSocket/HMAC/binary core with native screen capture, UI tree inspection, mouse/keyboard/touch automation, WAV audio recording, root-jailed file transfer, window management, native OS approval dialogs, and gated shell execution.
 - **`android/` (`dev.omnipilot.app`)**: Kotlin + Jetpack Compose Material 3 companion app (`v1.0.1`) supporting both **Native Android OS Automation** (`AccessibilityService` UI coordinates, multi-touch gestures, Android 11+ screenshots; optional `OmniPilotImeService` `InputMethodService` for hardware-equivalent `CTRL+W` / `ALT+TAB` / `F1..F24` combos; `MediaProjection` + `AudioPlaybackCapture`; flavor-isolated storage) and a **Built-in In-App WebView Browser Mode** (`Auto` / `WebView Only` / `Native Only` hybrid routing, zero Accessibility/MediaProjection/IME permissions required for WebView automation, multi-tab `BrowserScreen`, DOM coordinate mapping, and Canvas capture).
+- **`.agents/skills/omnipilot/` (`agentskills.io` Agent Skill)**: Portable, Markdown-only skill package ([`SKILL.md`](.agents/skills/omnipilot/SKILL.md) + `references/`) teaching Antigravity, Claude Code, OpenAI Codex CLI, and Gemini CLI how to run OmniPilot's perceive-act loop, Android WebView & Native control, and error recovery safely.
+
+---
+
+## Documentation Index
+
+- **[Getting Started](docs/GETTING_STARTED.md)** — Install CLI, start `omnic serve`, pair Android/Desktop/Browser, install the Agent Skill, and configure VPS `wss://` TLS proxies.
+- **[AI Agent Guide](docs/AI_AGENT_GUIDE.md)** — End-to-end guide for Antigravity, Claude Code, OpenAI Codex CLI, Gemini CLI, and custom agent loops (`SKILL.md` installation, `--json` perception loop, Android WebView & Native playbooks, CAPTCHA checkpoints).
+- **[CLI Reference](docs/CLI_REFERENCE.md)** — Complete command-by-command and flag-by-flag reference across all 34 CLI commands and 29 wire methods.
+- **[Android Guide](docs/ANDROID_GUIDE.md)** — Hybrid `Auto` / `WebView Only` / `Native Only` architecture, Permission Matrix, `BrowserScreen` multi-tab engine, `UrlPolicy`, Android 13+ Restricted Settings, `github` vs `play` flavors, and WebView caveats.
+- **[Desktop & Browser Guide](docs/DESKTOP_AND_BROWSER_GUIDE.md)** — Windows, Linux (X11/Wayland), and macOS agent flags, hotkeys & OS prerequisites, plus Chromium MV3 Extension setup, HiDPI normalization, and boundaries.
+- **[Troubleshooting & Security](docs/TROUBLESHOOTING_AND_SECURITY.md)** — Security architecture, all 17 `ERR_*` codes with fixes, and FAQ.
+- **[Agent Skill (`SKILL.md`)](.agents/skills/omnipilot/SKILL.md)** — Standard `agentskills.io` skill for AI coding agents ([Mobile Control](.agents/skills/omnipilot/references/mobile-control.md), [CLI Playbook](.agents/skills/omnipilot/references/cli-playbook.md), [Error Recovery](.agents/skills/omnipilot/references/error-recovery.md)).
+- **[Architecture Blueprint (`PLAN.md`)](PLAN.md)** — Protocol framing, wire schemas, repository layout, and subsystem design.
 
 ---
 
