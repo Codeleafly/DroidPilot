@@ -1,7 +1,9 @@
 package dev.omnipilot.app.browser
 
 import dev.omnipilot.app.ime.KeyCodeMapper
+import dev.omnipilot.app.protocol.ProtocolJson
 import dev.omnipilot.app.protocol.ValidatedKey
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -161,13 +163,29 @@ object WebViewDomBridge {
     fun decodeEvaluateJavascriptString(raw: String?): String? {
         if (raw == null || raw == "null") return null
         val parsed = runCatching {
-            dev.omnipilot.app.protocol.ProtocolJson.json.parseToJsonElement(raw)
+            ProtocolJson.json.parseToJsonElement(raw)
         }.getOrNull() ?: return null
         return when (parsed) {
             is JsonNull -> null
             is JsonPrimitive -> parsed.content
             else -> parsed.toString()
         }
+    }
+
+    /**
+     * Encodes a string or JsonObject as a JavaScript literal safe on all Android API 26+ WebViews
+     * (escaping U+2028/U+2029 line/paragraph separators).
+     */
+    fun encodeJsStringLiteral(value: String): String {
+        return ProtocolJson.json.encodeToString(value)
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+    }
+
+    fun encodeJsJsonLiteral(value: JsonObject): String {
+        return ProtocolJson.json.encodeToString(value)
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
     }
 
     /**
@@ -212,16 +230,26 @@ object WebViewDomBridge {
   }
 
   function getScaleContext(vp) {
-    var cssW = Math.max(1, window.innerWidth || (document.documentElement && document.documentElement.clientWidth) || 1);
-    var cssH = Math.max(1, window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 1);
+    var layoutW = Math.max(1, window.innerWidth || (document.documentElement && document.documentElement.clientWidth) || 1);
+    var layoutH = Math.max(1, window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 1);
+    var vv = window.visualViewport;
+    var isZoomed = Boolean(vv && typeof vv.scale === 'number' && Math.abs(vv.scale - 1) > 0.01 && vv.width > 0 && vv.height > 0);
+    var cssW = isZoomed ? vv.width : layoutW;
+    var cssH = isZoomed ? vv.height : layoutH;
+    var offsetLeft = (isZoomed && typeof vv.offsetLeft === 'number') ? vv.offsetLeft : 0;
+    var offsetTop = (isZoomed && typeof vv.offsetTop === 'number') ? vv.offsetTop : 0;
     var viewW = Math.max(1, Math.round((vp && vp.viewWidth) || (cssW * (window.devicePixelRatio || 1))));
     var viewH = Math.max(1, Math.round((vp && vp.viewHeight) || (cssH * (window.devicePixelRatio || 1))));
     var dpr = window.devicePixelRatio || (viewW / cssW) || 1;
     var densityDpi = Math.round((vp && vp.densityDpi) || (96 * dpr));
     var rotation = (vp && typeof vp.rotation === 'number') ? vp.rotation : 0;
     return {
+      layoutW: layoutW,
+      layoutH: layoutH,
       cssW: cssW,
       cssH: cssH,
+      offsetLeft: offsetLeft,
+      offsetTop: offsetTop,
       viewW: viewW,
       viewH: viewH,
       scaleX: viewW / cssW,
@@ -244,8 +272,8 @@ object WebViewDomBridge {
 
   function toCssPoint(vx, vy, ctx) {
     return {
-      x: clamp(vx / ctx.scaleX, 0, Math.max(0, ctx.cssW - 0.5)),
-      y: clamp(vy / ctx.scaleY, 0, Math.max(0, ctx.cssH - 0.5))
+      x: clamp(ctx.offsetLeft + (vx / ctx.scaleX), 0, Math.max(0, ctx.layoutW - 0.5)),
+      y: clamp(ctx.offsetTop + (vy / ctx.scaleY), 0, Math.max(0, ctx.layoutH - 0.5))
     };
   }
 
@@ -502,7 +530,12 @@ object WebViewDomBridge {
 
         var rect = el.getBoundingClientRect();
         if (rect.width < 2 || rect.height < 2) continue;
-        if (rect.right <= 0 || rect.bottom <= 0 || rect.left >= cssW || rect.top >= cssH) continue;
+        if (
+          rect.right <= ctx.offsetLeft ||
+          rect.bottom <= ctx.offsetTop ||
+          rect.left >= (ctx.offsetLeft + cssW) ||
+          rect.top >= (ctx.offsetTop + cssH)
+        ) continue;
 
         var role = (el.getAttribute('role') || '').toLowerCase();
         var inputType = tag === 'input' ? (el.type || 'text').toLowerCase() : '';
@@ -557,10 +590,10 @@ object WebViewDomBridge {
 
         if (!isInteractive && !text && !contentDesc && !el.id) continue;
 
-        var left = Math.round(clamp(rect.left * ctx.scaleX, 0, ctx.viewW));
-        var top = Math.round(clamp(rect.top * ctx.scaleY, 0, ctx.viewH));
-        var right = Math.round(clamp(rect.right * ctx.scaleX, 0, ctx.viewW));
-        var bottom = Math.round(clamp(rect.bottom * ctx.scaleY, 0, ctx.viewH));
+        var left = Math.round(clamp((rect.left - ctx.offsetLeft) * ctx.scaleX, 0, ctx.viewW));
+        var top = Math.round(clamp((rect.top - ctx.offsetTop) * ctx.scaleY, 0, ctx.viewH));
+        var right = Math.round(clamp((rect.right - ctx.offsetLeft) * ctx.scaleX, 0, ctx.viewW));
+        var bottom = Math.round(clamp((rect.bottom - ctx.offsetTop) * ctx.scaleY, 0, ctx.viewH));
         if (right <= left || bottom <= top) continue;
 
         var className = (typeof el.className === 'string' && el.className.trim())
@@ -686,7 +719,7 @@ object WebViewDomBridge {
     }));
   }
 
-  async function handleTapOrClick(params, vp, token) {
+  async function handleTapOrClick(params, vp, token, defaultDur) {
     requireFiniteNum(params && params.x, 'x');
     requireFiniteNum(params && params.y, 'y');
     var ctx = getScaleContext(vp);
@@ -699,7 +732,7 @@ object WebViewDomBridge {
     var bCode = buttonCode(buttonName);
     var bMask = buttonMask(buttonName);
     var clicks = clamp(params.clicks || 1, 1, 5);
-    var baseDur = params.durationMs || 50;
+    var baseDur = params.durationMs != null ? params.durationMs : (defaultDur || 50);
 
     var lastPt = clampViewPoint(params.x, params.y, ctx);
     for (var c = 1; c <= clicks; c++) {
@@ -747,8 +780,8 @@ object WebViewDomBridge {
   }
 
   async function handleMove(params, vp, token) {
-    var hasWaypoints = params && params.waypoints !== undefined;
-    var hasXY = params && (params.x !== undefined || params.y !== undefined);
+    var hasWaypoints = params && params.waypoints != null;
+    var hasXY = params && (params.x != null || params.y != null);
     if (!hasWaypoints && !hasXY) throw invalidPayload('move requires (x, y) or waypoints.');
     if (hasWaypoints) {
       if (!Array.isArray(params.waypoints) || params.waypoints.length === 0) {
@@ -815,20 +848,20 @@ object WebViewDomBridge {
   }
 
   async function handleScroll(params, vp, token) {
-    if (params && params.direction !== undefined && ['up', 'down', 'left', 'right'].indexOf(params.direction) === -1) {
+    if (params && params.direction != null && ['up', 'down', 'left', 'right'].indexOf(params.direction) === -1) {
       throw invalidPayload('Unsupported scroll direction "' + params.direction + '".');
     }
-    if (!params || (!params.direction && params.dx === undefined && params.dy === undefined)) {
+    if (!params || (!params.direction && params.dx == null && params.dy == null)) {
       throw invalidPayload('scroll requires direction or dx/dy.');
     }
-    if (params.x !== undefined) requireFiniteNum(params.x, 'x');
-    if (params.y !== undefined) requireFiniteNum(params.y, 'y');
-    if (params.dx !== undefined) requireFiniteNum(params.dx, 'dx');
-    if (params.dy !== undefined) requireFiniteNum(params.dy, 'dy');
+    if (params.x != null) requireFiniteNum(params.x, 'x');
+    if (params.y != null) requireFiniteNum(params.y, 'y');
+    if (params.dx != null) requireFiniteNum(params.dx, 'dx');
+    if (params.dy != null) requireFiniteNum(params.dy, 'dy');
 
     var ctx = getScaleContext(vp);
-    var vx = params.x !== undefined ? clamp(params.x, 0, ctx.viewW - 1) : Math.round(ctx.viewW / 2);
-    var vy = params.y !== undefined ? clamp(params.y, 0, ctx.viewH - 1) : Math.round(ctx.viewH / 2);
+    var vx = params.x != null ? clamp(params.x, 0, ctx.viewW - 1) : Math.round(ctx.viewW / 2);
+    var vy = params.y != null ? clamp(params.y, 0, ctx.viewH - 1) : Math.round(ctx.viewH / 2);
     var cssPt = toCssPoint(vx, vy, ctx);
     var human = Boolean(params.human);
 
@@ -842,8 +875,8 @@ object WebViewDomBridge {
       if (params.direction === 'right') totalDx = amount * unitPx;
       if (params.direction === 'left') totalDx = -amount * unitPx;
     }
-    if (params.dx !== undefined) totalDx = params.dx * unitPx;
-    if (params.dy !== undefined) totalDy = params.dy * unitPx;
+    if (params.dx != null) totalDx = params.dx * unitPx;
+    if (params.dy != null) totalDy = params.dy * unitPx;
 
     var target = deepElementFromCssPoint(cssPt.x, cssPt.y);
     var scrollTarget = findScrollableAncestor(target, totalDx, totalDy);
@@ -1195,7 +1228,7 @@ object WebViewDomBridge {
   async function handleJoystick(params, vp, token) {
     requireFiniteNum(params && params.x, 'x');
     requireFiniteNum(params && params.y, 'y');
-    if (params.waypoints !== undefined) {
+    if (params.waypoints != null) {
       if (!Array.isArray(params.waypoints) || params.waypoints.length === 0) {
         throw invalidPayload('joystick waypoints must be a non-empty array of [x, y].');
       }
@@ -1208,7 +1241,7 @@ object WebViewDomBridge {
     var targetPts = [];
     if (Array.isArray(params.waypoints)) {
       targetPts = params.waypoints.map(function(p) { return [p[0], p[1]]; });
-    } else if (params.angle !== undefined && params.distance !== undefined) {
+    } else if (params.angle != null && params.distance != null) {
       var rad = (params.angle * Math.PI) / 180;
       targetPts = [[origin.x + params.distance * Math.cos(rad), origin.y - params.distance * Math.sin(rad)]];
     } else {
@@ -1527,6 +1560,7 @@ object WebViewDomBridge {
             } else if (!editable) {
               if (canonical === 'SPACE' || canonical === 'PAGE_DOWN') window.scrollBy(0, Math.round(window.innerHeight * 0.85));
               else if (canonical === 'PAGE_UP') window.scrollBy(0, -Math.round(window.innerHeight * 0.85));
+              else if (canonical === 'HOME') window.scrollTo(0, 0);
               else if (canonical === 'END') window.scrollTo(0, document.documentElement.scrollHeight);
               else if (canonical === 'DOWN') window.scrollBy(0, 80);
               else if (canonical === 'UP') window.scrollBy(0, -80);
@@ -1599,9 +1633,11 @@ object WebViewDomBridge {
         var res;
         switch (command) {
           case 'tap':
-          case 'long_press':
           case 'click':
-            res = { ok: true, data: await handleTapOrClick(params || {}, vp, token) };
+            res = { ok: true, data: await handleTapOrClick(params || {}, vp, token, 50) };
+            break;
+          case 'long_press':
+            res = { ok: true, data: await handleTapOrClick(params || {}, vp, token, 600) };
             break;
           case 'move':
             res = { ok: true, data: await handleMove(params || {}, vp, token) };

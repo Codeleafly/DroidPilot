@@ -142,6 +142,7 @@ async function connectMockClient(
   const authResult = await authPromise;
   return {
     sessionToken: authResult.sessionToken,
+    sendText,
     destroy: () => socket.sock.destroy(),
     close: () => {
       if (!socket.sock.destroyed) {
@@ -957,4 +958,27 @@ test('routes --method webview screenshot and browser subcommands cleanly to andr
   assert.equal(recorded.some((r) => r.command === 'screenshot' && r.params.method === 'webview'), true);
   assert.equal(recorded.some((r) => r.command === 'browser' && r.params.action === 'new-tab' && r.params.url === 'https://example.org'), true);
   assert.equal(recorded.some((r) => r.command === 'browser' && r.params.action === 'eval' && r.params.tabId === 1), true);
+
+  // Verify DEVICE_STATUS updates session capabilities dynamically when mode changes
+  const sessionBefore = daemon.wsServer.getConnectedDevices()[0];
+  assert.ok(sessionBefore.capabilities.includes('webview'));
+  const statusPromise = new Promise((resolve) => daemon.wsServer.once('device_status', resolve));
+  androidClient.sendText({
+    type: 'device_status',
+    paused: false,
+    permissions: { accessibility: true, mediaProjection: false, storage: false, audioRecord: false, notification: true, webview: false, browser: false, automationMode: 'native_only' },
+    screen: { width: 1080, height: 1920, densityDpi: 420, rotation: 0 },
+    activePackage: 'com.android.settings',
+    batteryLevel: 90,
+    platform: 'android',
+    sdkInt: 35,
+    deviceName: 'Pixel 9 WebView',
+    appVersion: '1.0.0',
+    flavor: 'github',
+    capabilities: ['screenshot', 'ui_tree', 'tap'],
+  });
+  await statusPromise;
+  const sessionAfter = daemon.wsServer.getConnectedDevices()[0];
+  assert.equal(sessionAfter.capabilities.includes('webview'), false);
+  assert.equal(sessionAfter.status.permissions.automationMode, 'native_only');
 });

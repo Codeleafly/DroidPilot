@@ -82,7 +82,7 @@ fun BrowserScreen(
     var urlText by remember(activeTab?.id) {
         mutableStateOf(activeTab?.url?.takeIf { it != "about:blank" }.orEmpty())
     }
-    var urlError by remember { mutableStateOf<String?>(null) }
+    var urlError by remember(activeTab?.id) { mutableStateOf<String?>(null) }
 
     LaunchedEffect(activeTab?.url) {
         val u = activeTab?.url.orEmpty()
@@ -365,10 +365,10 @@ fun BrowserScreen(
                     // Track activeId so Compose re-runs update when switching tabs.
                     @Suppress("UNUSED_VARIABLE")
                     val currentId = activeId
-                    val wv = WebViewTabManager.obtainActiveWebViewForDisplay()
+                    val wv = WebViewTabManager.obtainActiveWebViewForDisplay(container)
                     if (wv != null) {
                         if (container.childCount != 1 || container.getChildAt(0) !== wv) {
-                            container.removeAllViews()
+                            WebViewTabManager.detachContainerWebViews(container)
                             container.addView(
                                 wv,
                                 FrameLayout.LayoutParams(
@@ -378,12 +378,12 @@ fun BrowserScreen(
                             )
                         }
                     } else {
-                        container.removeAllViews()
+                        WebViewTabManager.detachContainerWebViews(container)
                     }
                 },
                 onRelease = { container ->
-                    // Detach live WebView cleanly without destroying it so background service retains tabs.
-                    container.removeAllViews()
+                    // Detach live WebView cleanly without destroying it or leaking Activity context.
+                    WebViewTabManager.detachContainerWebViews(container)
                 },
             )
         }

@@ -4,9 +4,11 @@ import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.MutableContextWrapper
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -18,6 +20,7 @@ import android.webkit.JsPromptResult
 import kotlinx.coroutines.CancellationException
 import android.webkit.JsResult
 import android.webkit.PermissionRequest
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -25,7 +28,6 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import dev.omnipilot.app.capture.ScreenCaptureManager
-import dev.omnipilot.app.protocol.CommandValidator
 import dev.omnipilot.app.protocol.ProtocolJson
 import dev.omnipilot.app.protocol.ScreenInfo
 import dev.omnipilot.app.protocol.UiElementDto
@@ -42,7 +44,6 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -106,17 +107,23 @@ object WebViewTabManager {
         var isLoading: Boolean = false,
         var canGoBack: Boolean = false,
         var canGoForward: Boolean = false,
+        @Volatile var destroyed: Boolean = false,
     )
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val tabs = mutableListOf<TabEntry>()
     private var nextTabId = 1
     private var activeTabId: Int? = null
+    @Volatile
     private var appContext: Context? = null
     private var defaultMobileUa: String? = null
     private var desktopMode = false
+    @Volatile
     private var viewportWidth = 1080
+    @Volatile
     private var viewportHeight = 1920
+    @Volatile
+    private var hasViewportOverride = false
 
     private val pendingAsyncCalls = ConcurrentHashMap<String, CompletableDeferred<String>>()
 
@@ -135,9 +142,9 @@ object WebViewTabManager {
     fun init(context: Context) {
         val app = context.applicationContext
         appContext = app
-        val screen = runCatching { ScreenCaptureManager.getScreenInfo(app) }.getOrNull()
-        if (screen != null && screen.width > 0 && screen.height > 0) {
-            if (tabs.isEmpty()) {
+        if (!hasViewportOverride) {
+            val screen = runCatching { ScreenCaptureManager.getScreenInfo(app) }.getOrNull()
+            if (screen != null && screen.width > 0 && screen.height > 0) {
                 viewportWidth = screen.width
                 viewportHeight = (screen.height * 0.82f).toInt().coerceAtLeast(640)
             }
@@ -146,6 +153,7 @@ object WebViewTabManager {
 
     fun updateViewportSize(width: Int, height: Int) {
         if (width >= 200 && height >= 200) {
+            hasViewportOverride = true
             viewportWidth = width
             viewportHeight = height
         }
@@ -231,7 +239,7 @@ object WebViewTabManager {
             val tabIds = tabs.map { it.id }
             activeTabId = CommandRouter.nextActiveTabAfterClose(tabIds, activeTabId, closedId)
             tabs.remove(entry)
-            destroyWebViewOnMain(entry.webView)
+            destroyWebViewOnMain(entry)
             publishStateOnMain()
             closedId
         }
@@ -298,25 +306,58 @@ object WebViewTabManager {
     }
 
     /**
-     * Returns the live active WebView on the main thread, detaching it from any stale parent
-     * without destroying it so Compose AndroidView can re-attach it cleanly.
+     * Returns the live active WebView on the main thread, detaching it only if attached to a different
+     * parent, and binding its MutableContextWrapper safely to [targetContainer]'s context while displayed.
      */
-    fun obtainActiveWebViewForDisplay(): WebView? {
+    fun obtainActiveWebViewForDisplay(targetContainer: ViewGroup? = null): WebView? {
         check(Looper.myLooper() == Looper.getMainLooper()) {
             "obtainActiveWebViewForDisplay must run on the main looper."
         }
         val entry = resolveTabEntry(null) ?: return null
         val wv = entry.webView
-        (wv.parent as? ViewGroup)?.removeView(wv)
+        val currentParent = wv.parent as? ViewGroup
+        if (currentParent != null && currentParent !== targetContainer) {
+            currentParent.removeView(wv)
+            resetWebViewContextOnMain(wv)
+        }
+        if (targetContainer != null) {
+            (wv.context as? MutableContextWrapper)?.baseContext = targetContainer.context
+        }
         return wv
     }
 
-    fun detachWebViewFromDisplay(webView: WebView) {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            (webView.parent as? ViewGroup)?.removeView(webView)
-        } else {
-            mainHandler.post { (webView.parent as? ViewGroup)?.removeView(webView) }
+    fun detachContainerWebViews(container: ViewGroup) {
+        val detach = {
+            for (i in 0 until container.childCount) {
+                val child = container.getChildAt(i)
+                if (child is WebView) {
+                    resetWebViewContextOnMain(child)
+                }
+            }
+            container.removeAllViews()
         }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            detach()
+        } else {
+            mainHandler.post(detach)
+        }
+    }
+
+    fun detachWebViewFromDisplay(webView: WebView) {
+        val detach = {
+            (webView.parent as? ViewGroup)?.removeView(webView)
+            resetWebViewContextOnMain(webView)
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            detach()
+        } else {
+            mainHandler.post(detach)
+        }
+    }
+
+    private fun resetWebViewContextOnMain(webView: WebView) {
+        val app = appContext ?: return
+        (webView.context as? MutableContextWrapper)?.baseContext = app
     }
 
     fun abortPendingActions() {
@@ -349,7 +390,7 @@ object WebViewTabManager {
             activeTabId = null
             nextTabId = 1
             for (entry in copy) {
-                destroyWebViewOnMain(entry.webView)
+                destroyWebViewOnMain(entry)
             }
             publishStateOnMain()
         }
@@ -390,13 +431,18 @@ object WebViewTabManager {
         onConfirmPost: (String, String, String) -> Unit,
         onConfirmDismiss: (String) -> Unit,
     ): JsonElement {
+        if (SafetyGate.isPaused.value) throw PausedByUserException()
         init(context)
         return when (req.action) {
             "tabs" -> listTabs(context)
             "new-tab" -> {
-                val created = openTab(context, req.url)
+                val validatedUrl = if (req.url != null) UrlPolicy.requireAllowedHttpUrl(req.url) else "about:blank"
+                val (created, index) = onMain {
+                    val entry = createTabOnMain(validatedUrl, makeActive = true)
+                    snapshotFor(entry) to tabs.indexOfFirst { it.id == entry.id }.coerceAtLeast(0)
+                }
                 buildJsonObject {
-                    put("tab", tabSnapshotToJson(created, tabs.indexOfFirst { it.id == created.id }.coerceAtLeast(0)))
+                    put("tab", tabSnapshotToJson(created, index))
                 }
             }
             "close-tab" -> {
@@ -438,6 +484,9 @@ object WebViewTabManager {
                         onConfirmPost(pending.id, pending.actionTitle, pending.description)
                     },
                 )
+                if (SafetyGate.isPaused.value) {
+                    throw PausedByUserException()
+                }
                 if (!approved) {
                     throw WebViewUserDeniedException("Browser JS evaluation denied by user or timed out.")
                 }
@@ -456,11 +505,13 @@ object WebViewTabManager {
         includeAll: Boolean,
         tabId: Int? = null,
     ): JsonObject {
+        if (SafetyGate.isPaused.value) throw PausedByUserException()
         init(context)
         val (entry, dims) = prepareTabForCommand(context, tabId)
         val vpJson = buildViewportJson(context, dims.first, dims.second)
         val paramsJson = buildJsonObject { put("includeAll", includeAll) }
         val resObj = invokeSyncBridge(entry.webView, "ui_tree", paramsJson, vpJson)
+        if (SafetyGate.isPaused.value) throw PausedByUserException()
         val dataObj = resObj["data"]?.jsonObject
             ?: throw IllegalStateException("Malformed ui_tree response from WebView.")
         return dataObj
@@ -472,6 +523,7 @@ object WebViewTabManager {
         includeAll: Boolean,
         tabId: Int? = null,
     ): WebViewCapturedScreen {
+        if (SafetyGate.isPaused.value) throw PausedByUserException()
         init(context)
         val (entry, _) = prepareTabForCommand(context, tabId)
         val screenInfo = ScreenCaptureManager.getScreenInfo(context)
@@ -481,13 +533,19 @@ object WebViewTabManager {
         } else {
             evaluateRawJs(entry.webView, "void 0")
         }
+        if (SafetyGate.isPaused.value) throw PausedByUserException()
 
         val (bitmap, actualW, actualH) = onMain {
             val (curW, curH) = ensureMeasuredAndLaidOutOnMain(entry.webView)
             val bmp = Bitmap.createBitmap(curW, curH, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(bmp)
             canvas.drawColor(Color.WHITE)
+            canvas.save()
+            // View.draw(canvas) expects the canvas to be translated by (-scrollX, -scrollY)
+            // so scrolled content aligns 1:1 with viewport-relative getBoundingClientRect() bounds.
+            canvas.translate(-entry.webView.scrollX.toFloat(), -entry.webView.scrollY.toFloat())
             entry.webView.draw(canvas)
+            canvas.restore()
             Triple(bmp, curW, curH)
         }
 
@@ -673,9 +731,9 @@ object WebViewTabManager {
         params: JsonObject,
         vpJson: JsonObject,
     ): JsonObject {
-        val cmdLiteral = ProtocolJson.json.encodeToString(command)
-        val paramsLiteral = ProtocolJson.json.encodeToString(params)
-        val vpLiteral = ProtocolJson.json.encodeToString(vpJson)
+        val cmdLiteral = WebViewDomBridge.encodeJsStringLiteral(command)
+        val paramsLiteral = WebViewDomBridge.encodeJsJsonLiteral(params)
+        val vpLiteral = WebViewDomBridge.encodeJsJsonLiteral(vpJson)
         val raw = evaluateRawJs(
             webView,
             "globalThis.__omniPilotWvSync($cmdLiteral, $paramsLiteral, $vpLiteral)",
@@ -698,10 +756,10 @@ object WebViewTabManager {
         val deferred = CompletableDeferred<String>()
         pendingAsyncCalls[callId] = deferred
         try {
-            val callLiteral = ProtocolJson.json.encodeToString(callId)
-            val cmdLiteral = ProtocolJson.json.encodeToString(command)
-            val paramsLiteral = ProtocolJson.json.encodeToString(params)
-            val vpLiteral = ProtocolJson.json.encodeToString(vpJson)
+            val callLiteral = WebViewDomBridge.encodeJsStringLiteral(callId)
+            val cmdLiteral = WebViewDomBridge.encodeJsStringLiteral(command)
+            val paramsLiteral = WebViewDomBridge.encodeJsJsonLiteral(params)
+            val vpLiteral = WebViewDomBridge.encodeJsJsonLiteral(vpJson)
             onMain {
                 webView.evaluateJavascript(
                     "globalThis.__omniPilotWvAsync($callLiteral, $cmdLiteral, $paramsLiteral, $vpLiteral)",
@@ -722,32 +780,45 @@ object WebViewTabManager {
         val entry = onMain {
             resolveTabEntry(tabId) ?: throw WebViewTargetNotFoundException("Tab [$tabId] not found.")
         }
-        val exprWrapped = buildEvalWrapper(script, asExpression = true)
-        var raw = evaluateRawJs(entry.webView, exprWrapped)
-        var decoded = WebViewDomBridge.decodeEvaluateJavascriptString(raw)
-        if (decoded == null) {
-            val stmtWrapped = buildEvalWrapper(script, asExpression = false)
-            raw = evaluateRawJs(entry.webView, stmtWrapped)
-            decoded = WebViewDomBridge.decodeEvaluateJavascriptString(raw)
+        val callId = UUID.randomUUID().toString()
+        val deferred = CompletableDeferred<String>()
+        pendingAsyncCalls[callId] = deferred
+        try {
+            val exprWrapped = buildEvalWrapper(script, asExpression = true, callId = callId)
+            var raw = evaluateRawJs(entry.webView, exprWrapped)
+            var decoded = WebViewDomBridge.decodeEvaluateJavascriptString(raw)
+            if (decoded == null) {
+                val stmtWrapped = buildEvalWrapper(script, asExpression = false, callId = callId)
+                raw = evaluateRawJs(entry.webView, stmtWrapped)
+                decoded = WebViewDomBridge.decodeEvaluateJavascriptString(raw)
+            }
+            if (decoded == null) {
+                throw IllegalStateException("Browser eval script failed to parse or returned null.")
+            }
+            var obj = ProtocolJson.json.parseToJsonElement(decoded).jsonObject
+            if (obj["pending"]?.jsonPrimitive?.booleanOrNull == true) {
+                val asyncStr = withTimeoutOrNull(30_000L) { deferred.await() }
+                    ?: throw IllegalStateException("Browser eval Promise timed out after 30000ms.")
+                obj = ProtocolJson.json.parseToJsonElement(asyncStr).jsonObject
+            }
+            val ok = obj["ok"]?.jsonPrimitive?.booleanOrNull ?: false
+            if (!ok) {
+                val errMsg = obj["error"]?.jsonPrimitive?.content ?: "Eval error"
+                throw IllegalStateException("Eval error: $errMsg")
+            }
+            return obj["result"] ?: JsonNull
+        } finally {
+            pendingAsyncCalls.remove(callId)
         }
-        if (decoded == null) {
-            throw IllegalStateException("Browser eval script failed to parse or returned null.")
-        }
-        val obj = ProtocolJson.json.parseToJsonElement(decoded).jsonObject
-        val ok = obj["ok"]?.jsonPrimitive?.booleanOrNull ?: false
-        if (!ok) {
-            val errMsg = obj["error"]?.jsonPrimitive?.content ?: "Eval error"
-            throw IllegalStateException("Eval error: $errMsg")
-        }
-        return obj["result"] ?: JsonNull
     }
 
-    private fun buildEvalWrapper(code: String, asExpression: Boolean): String {
+    private fun buildEvalWrapper(code: String, asExpression: Boolean, callId: String): String {
         val body = if (asExpression) {
             "var __v = (\n$code\n);"
         } else {
             "var __v = (function(){\n$code\n})();"
         }
+        val callLiteral = WebViewDomBridge.encodeJsStringLiteral(callId)
         return """
 (function(){
   function __opSer(v){
@@ -757,7 +828,16 @@ object WebViewTabManager {
   }
   try{
     $body
-    if(__v && typeof __v.then==='function'){return JSON.stringify({ok:true,result:'[Promise]'});}
+    if(__v && typeof __v.then==='function'){
+      if(globalThis.__omniPilotNative && typeof globalThis.__omniPilotNative.onResult==='function'){
+        Promise.resolve(__v).then(
+          function(val){globalThis.__omniPilotNative.onResult($callLiteral, JSON.stringify({ok:true,result:__opSer(val)}));},
+          function(err){globalThis.__omniPilotNative.onResult($callLiteral, JSON.stringify({ok:false,error:(err&&err.message)?err.message:String(err)}));}
+        );
+        return JSON.stringify({pending:true});
+      }
+      return JSON.stringify({ok:true,result:'[Promise]'});
+    }
     return JSON.stringify({ok:true,result:__opSer(__v)});
   }catch(e){
     return JSON.stringify({ok:false,error:(e&&e.message)?e.message:String(e)});
@@ -827,7 +907,8 @@ object WebViewTabManager {
         }
         val ctx = appContext ?: throw IllegalStateException("WebViewTabManager is not initialized.")
         val tabId = nextTabId++
-        val wv = WebView(ctx).apply {
+        val wvContext = MutableContextWrapper(ctx)
+        val wv = WebView(wvContext).apply {
             setBackgroundColor(Color.WHITE)
             if (defaultMobileUa == null) {
                 defaultMobileUa = runCatching { WebSettings.getDefaultUserAgent(ctx) }.getOrNull()
@@ -846,8 +927,10 @@ object WebViewTabManager {
 
         wv.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                if (entry.destroyed) return true
                 val targetUrl = request?.url?.toString()
-                if (UrlPolicy.isAllowedHttpUrl(targetUrl)) {
+                val isMain = request?.isForMainFrame ?: true
+                if (UrlPolicy.isAllowedWebViewNavigation(targetUrl, isMain)) {
                     return false
                 }
                 val blocked = targetUrl ?: "(unknown)"
@@ -857,6 +940,7 @@ object WebViewTabManager {
             }
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                if (entry.destroyed) return
                 entry.isLoading = true
                 if (!url.isNullOrBlank()) entry.url = url
                 entry.canGoBack = view?.canGoBack() ?: false
@@ -865,6 +949,7 @@ object WebViewTabManager {
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
+                if (entry.destroyed) return
                 entry.isLoading = false
                 if (!url.isNullOrBlank()) entry.url = url
                 val t = view?.title?.trim()
@@ -880,6 +965,7 @@ object WebViewTabManager {
                 request: WebResourceRequest?,
                 error: WebResourceError?,
             ) {
+                if (entry.destroyed) return
                 if (request?.isForMainFrame == true) {
                     entry.isLoading = false
                     publishStateOnMain()
@@ -889,6 +975,7 @@ object WebViewTabManager {
 
         wv.webChromeClient = object : WebChromeClient() {
             override fun onReceivedTitle(view: WebView?, title: String?) {
+                if (entry.destroyed) return
                 val t = title?.trim()
                 if (!t.isNullOrEmpty()) {
                     entry.title = t
@@ -897,11 +984,25 @@ object WebViewTabManager {
             }
 
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                if (entry.destroyed) return
                 entry.isLoading = newProgress < 100
                 entry.canGoBack = view?.canGoBack() ?: false
                 entry.canGoForward = view?.canGoForward() ?: false
                 publishStateOnMain()
             }
+
+            override fun onCreateWindow(
+                view: WebView?,
+                isDialog: Boolean,
+                isUserGesture: Boolean,
+                resultMsg: android.os.Message?,
+            ): Boolean = false
+
+            override fun onShowFileChooser(
+                webView: WebView?,
+                filePathCallback: ValueCallback<Array<Uri>>?,
+                fileChooserParams: FileChooserParams?,
+            ): Boolean = false
 
             override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
                 result?.cancel()
@@ -921,6 +1022,16 @@ object WebViewTabManager {
                 result: JsPromptResult?,
             ): Boolean {
                 result?.cancel()
+                return true
+            }
+
+            override fun onJsBeforeUnload(
+                view: WebView?,
+                url: String?,
+                message: String?,
+                result: JsResult?,
+            ): Boolean {
+                result?.confirm()
                 return true
             }
 
@@ -995,11 +1106,15 @@ object WebViewTabManager {
         return targetW to targetH
     }
 
-    private fun destroyWebViewOnMain(webView: WebView) {
+    private fun destroyWebViewOnMain(entry: TabEntry) {
+        entry.destroyed = true
+        val webView = entry.webView
         runCatching {
             webView.stopLoading()
             (webView.parent as? ViewGroup)?.removeView(webView)
+            resetWebViewContextOnMain(webView)
             webView.removeJavascriptInterface("__omniPilotNative")
+            webView.webChromeClient = null
             webView.loadUrl("about:blank")
             webView.clearHistory()
             webView.removeAllViews()

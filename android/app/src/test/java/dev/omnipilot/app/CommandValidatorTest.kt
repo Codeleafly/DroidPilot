@@ -300,6 +300,10 @@ class CommandValidatorTest {
         val ty = CommandValidator.parseType(obj("""{"text":"hello","human":true}"""))
         assertTrue(ty.human)
         assertEquals("auto", ty.mode)
+        assertEquals(42L, ty.delayMs)
+
+        val tyPasteHuman = CommandValidator.parseType(obj("""{"text":"hello","mode":"paste","human":true}"""))
+        assertEquals(0L, tyPasteHuman.delayMs)
 
         val comboItems = CommandValidator.parseCombo(
             obj("""{"steps":[{"type":"tap","x":50,"y":60},{"type":"type","text":"gg","human":true,"submit":true},{"type":"swipe","x1":10,"y1":20,"x2":100,"y2":200,"holdStartMs":120,"holdEndMs":80}],"repeat":3}"""),

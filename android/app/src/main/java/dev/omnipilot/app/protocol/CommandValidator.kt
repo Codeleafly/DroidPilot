@@ -501,9 +501,13 @@ object CommandValidator {
         require(mode in TYPE_MODES) {
             "Invalid type mode '$mode'. Allowed: ${TYPE_MODES.joinToString(", ")}"
         }
-        val defaultDelay = if (mode == "step") 35L else 0L
-        val delayMs = optLong(params, "delayMs", 0L, 2_000L) ?: defaultDelay
         val human = optBoolean(params, "human", false)
+        val defaultDelay = when {
+            mode == "step" -> 35L
+            human && mode != "paste" -> 42L
+            else -> 0L
+        }
+        val delayMs = optLong(params, "delayMs", 0L, 2_000L) ?: defaultDelay
         return ValidatedType(text, clear, submit, mode, delayMs, human)
     }
 

@@ -545,6 +545,9 @@ export class PilotWsServer extends EventEmitter {
         break;
       case WS_MESSAGE_TYPES.DEVICE_STATUS:
         session.lastStatus = msg;
+        if (Array.isArray(msg.capabilities)) {
+          session.capabilities = msg.capabilities.filter((c) => typeof c === 'string');
+        }
         this.emit('device_status', { deviceId: session.deviceId, status: msg });
         break;
       case WS_MESSAGE_TYPES.CMD_RESPONSE:

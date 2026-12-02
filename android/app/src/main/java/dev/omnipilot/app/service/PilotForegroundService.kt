@@ -157,6 +157,11 @@ class PilotForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannels()
+        val prefs = getSharedPreferences("omnipilot_ui", Context.MODE_PRIVATE)
+        val savedMode = AutomationMode.fromWireName(
+            prefs.getString("automation_mode", AutomationMode.AUTO.wireName),
+        )
+        SafetyGate.setAutomationMode(savedMode)
         WebViewTabManager.init(applicationContext)
         wsClient = PilotWsClient(this) { id, command, params, uploadedBytes ->
             executeRemoteCommand(id, command, params, uploadedBytes)
@@ -1018,7 +1023,11 @@ class PilotForegroundService : Service() {
                                     }
                                     "type" -> {
                                         val effMode = (step.mode ?: "auto").lowercase()
-                                        val effDelay = step.delayMs ?: if (effMode == "step") 35L else 0L
+                                        val effDelay = step.delayMs ?: when {
+                                            effMode == "step" -> 35L
+                                            effMode != "paste" && step.human -> 42L
+                                            else -> 0L
+                                        }
                                         executeType(
                                             text = step.text!!,
                                             clear = step.clear,
@@ -1258,6 +1267,9 @@ class PilotForegroundService : Service() {
                 else -> throw IllegalArgumentException("Unknown command: $command")
             }
 
+            if (SafetyGate.isPaused.value && command != "device_info") {
+                throw PausedByUserException()
+            }
             SafetyGate.recordLog(command, true)
             wsClient.sendCommandResponse(id = id, ok = true, data = data)
         } catch (t: Throwable) {
@@ -1302,7 +1314,9 @@ class PilotForegroundService : Service() {
             }
         }
         if (singleToken != null && singleToken in KeyCodeMapper.GLOBAL_ACTION_KEYS && singleToken != "BACK") {
-            if (PilotAccessibilityService.instance == null) {
+            if (SafetyGate.automationMode.value != AutomationMode.WEBVIEW_ONLY &&
+                PilotAccessibilityService.instance == null
+            ) {
                 throw AccessibilityDisabledException()
             }
             throw UnsupportedOperationException(

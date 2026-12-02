@@ -21,17 +21,30 @@ class WebViewBrowserEngineTest {
     @Test
     fun urlPolicy_allowsOnlyHttpAndHttps() {
         assertTrue(UrlPolicy.isAllowedHttpUrl("https://example.com"))
+        assertTrue(UrlPolicy.isAllowedHttpUrl("HTTPS://Example.COM/Path"))
         assertTrue(UrlPolicy.isAllowedHttpUrl("http://127.0.0.1:8080/path?q=1"))
+        assertTrue(UrlPolicy.isAllowedHttpUrl("https://[::1]:8080/test"))
         assertEquals("https://example.com/a", UrlPolicy.requireAllowedHttpUrl("  https://example.com/a  "))
+
+        assertTrue(UrlPolicy.isAllowedWebViewNavigation("about:blank", isForMainFrame = false))
+        assertFalse(UrlPolicy.isAllowedWebViewNavigation("about:blank", isForMainFrame = true))
+        assertFalse(UrlPolicy.isAllowedWebViewNavigation("javascript:alert(1)", isForMainFrame = false))
+        assertFalse(UrlPolicy.isAllowedWebViewNavigation("file:///etc/passwd", isForMainFrame = false))
 
         val blocked = listOf(
             "",
             "   ",
             "example.com",
+            "https:example.com",
+            "https://:8080/path",
+            "https://example.com:99999/path",
+            "https://example.com/\nfoo",
+            "https://example.com/a\u0000b",
             "file:///etc/passwd",
             "content://media/external/images/1",
             "intent://scan/#Intent;scheme=zxing;end",
             "javascript:alert(1)",
+            "JaVaScRiPt:alert(1)",
             "vbscript:msgbox(1)",
             "data:text/html,<h1>hi</h1>",
             "ftp://files.example.com/a.zip",
@@ -53,6 +66,9 @@ class WebViewBrowserEngineTest {
             UrlPolicy.normalizeUserUrlInput("javascript:alert(1)")
         }
         assertThrows(IllegalArgumentException::class.java) {
+            UrlPolicy.normalizeUserUrlInput("javascript:\nalert(1)")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
             UrlPolicy.normalizeUserUrlInput("file:///sdcard/secret.txt")
         }
         assertThrows(IllegalArgumentException::class.java) {
@@ -70,7 +86,8 @@ class WebViewBrowserEngineTest {
     fun commandRouter_autoModeSwitchesCleanlyByAccessibilityState() {
         val generalCmds = listOf(
             "ui_tree", "tap", "click", "move", "scroll", "swipe",
-            "long_press", "type", "key", "combo", "open_url",
+            "long_press", "pinch", "gesture", "multi_tap", "joystick",
+            "two_finger_swipe", "rotate", "type", "key", "combo", "open_url",
         )
         for (cmd in generalCmds) {
             assertEquals(
@@ -83,6 +100,18 @@ class WebViewBrowserEngineTest {
                 ExecutionTarget.NATIVE,
                 CommandRouter.resolve(cmd, AutomationMode.AUTO, accessibilityActive = true).target,
             )
+        }
+
+        for (sysCmd in listOf("device_info", "clipboard", "audio", "files.ls", "files.read", "files.write", "files.mkdir")) {
+            for (mode in AutomationMode.entries) {
+                for (acc in listOf(false, true)) {
+                    assertEquals(
+                        "$sysCmd should always route to NATIVE",
+                        ExecutionTarget.NATIVE,
+                        CommandRouter.resolve(sysCmd, mode, acc).target,
+                    )
+                }
+            }
         }
 
         // Browser & webview screenshots always route to WebView in AUTO regardless of Accessibility
@@ -167,6 +196,24 @@ class WebViewBrowserEngineTest {
         assertEquals(123, f12.keyCode)
 
         assertNull(WebViewDomBridge.decodeEvaluateJavascriptString("null"))
+        assertNull(WebViewDomBridge.decodeEvaluateJavascriptString(null))
         assertEquals("{\"ok\":true}", WebViewDomBridge.decodeEvaluateJavascriptString("\"{\\\"ok\\\":true}\""))
+        assertEquals("42", WebViewDomBridge.decodeEvaluateJavascriptString("42"))
+        assertEquals("true", WebViewDomBridge.decodeEvaluateJavascriptString("true"))
+
+        val literal = WebViewDomBridge.encodeJsStringLiteral("a\"b\\c\nd\u2028e\u2029f")
+        assertFalse(literal.contains('\u2028'))
+        assertFalse(literal.contains('\u2029'))
+        assertTrue(literal.contains("\\u2028"))
+        assertTrue(literal.contains("\\u2029"))
+
+        val jsonLit = WebViewDomBridge.encodeJsJsonLiteral(
+            kotlinx.serialization.json.buildJsonObject {
+                put("text", kotlinx.serialization.json.JsonPrimitive("hi\u2028\u2029"))
+            },
+        )
+        assertFalse(jsonLit.contains('\u2028'))
+        assertFalse(jsonLit.contains('\u2029'))
+        assertTrue(WebViewDomBridge.BRIDGE_SCRIPT.contains("canonical === 'HOME'"))
     }
 }
