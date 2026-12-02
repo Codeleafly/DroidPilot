@@ -81,6 +81,8 @@ class ProtocolCodecTest {
         assertTrue("scroll" in caps)
         assertTrue("hotkey" in caps)
         assertTrue("ime" in caps)
+        assertTrue("webview" in caps)
+        assertTrue("browser" in caps)
         assertTrue("windows" !in caps)
         assertTrue("shell" !in caps)
 
@@ -124,6 +126,9 @@ class ProtocolCodecTest {
         assertTrue(statusJson.contains(""""platform":"android""""))
         assertTrue(statusJson.contains(""""imeEnabled":true"""))
         assertTrue(statusJson.contains(""""imeActive":true"""))
+        assertTrue(statusJson.contains(""""webview":true"""))
+        assertTrue(statusJson.contains(""""browser":true"""))
+        assertTrue(statusJson.contains(""""automationMode":"auto""""))
         assertTrue(statusJson.contains(""""capabilities":["""))
     }
 }

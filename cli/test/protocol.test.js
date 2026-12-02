@@ -315,6 +315,7 @@ test('supports swipe holds, pinch/type human flags, combo type step & repeat, an
 test('supports browser platform, browser screenshot method, and browser command schemas', () => {
   assert.equal(SUPPORTED_PLATFORMS.has('browser'), true);
   assert.equal(SCREENSHOT_METHODS.has('browser'), true);
+  assert.equal(SCREENSHOT_METHODS.has('webview'), true);
   assert.deepEqual(
     Array.from(BROWSER_ACTIONS),
     ['tabs', 'new-tab', 'close-tab', 'back', 'forward', 'reload', 'eval'],
@@ -324,6 +325,7 @@ test('supports browser platform, browser screenshot method, and browser command 
     validateWsMessage({ type: 'auth_response', deviceId: 'chrome-1', hmac: 'c'.repeat(64), platform: 'browser' }),
   );
   assert.doesNotThrow(() => validateCommandParams('screenshot', { method: 'browser', includeUi: true }));
+  assert.doesNotThrow(() => validateCommandParams('screenshot', { method: 'webview', includeUi: true }));
 
   assert.doesNotThrow(() => validateCommandParams('browser', { action: 'tabs' }));
   assert.doesNotThrow(() => validateCommandParams('browser', { action: 'new-tab' }));
