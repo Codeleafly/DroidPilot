@@ -563,7 +563,7 @@ object WebViewTabManager {
         val normMods = parsed.modifiers.map { WebViewDomBridge.normalizeCanonicalModifier(it) }.distinct()
         val canonical = buildList {
             addAll(normMods)
-            parsed.primary?.let { add(it) }
+            parsed.primaryKey?.let { add(it) }
         }.joinToString("+")
 
         if (req.action == "press") {
